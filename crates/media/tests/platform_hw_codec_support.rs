@@ -322,8 +322,9 @@ fn injected_unsupported_platform_never_spawns_probe_even_when_forced() {
 }
 
 /// A real Linux target must make both public probe entries return the software state before any
-/// child process, fingerprint or circuit breaker file work.
-#[cfg(not(windows))]
+/// child process, fingerprint or circuit breaker file work. Windows and macOS support hardware
+/// codecs, so the public entries really do start a probe there.
+#[cfg(not(any(windows, target_os = "macos")))]
 #[test]
 fn real_unsupported_platform_public_probe_entries_never_spawn_or_touch_guard_file() {
     let _lock = GLOBAL_PROBE_TEST_LOCK

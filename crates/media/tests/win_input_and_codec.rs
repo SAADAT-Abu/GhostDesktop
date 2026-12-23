@@ -62,7 +62,7 @@ fn synthetic_bgra_frame(width: u32, height: u32, shade: u8) -> CapturedFrame {
 
 /// Verifies the pure OpenH264 policy decision: shape changes rebuild immediately; after the
 /// cooldown any bitrate decrease must converge, and increases only rebuild when the increase is
-/// >=25%.
+/// at least 25%.
 #[test]
 fn openh264_rebuild_policy_blocks_250ms_abr_thrashing() {
     let cur = sample_encoder_config(1280, 720, 60, 8_000);

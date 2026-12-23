@@ -54,7 +54,11 @@ fn dispatch(arguments: Vec<String>) -> Result<(), Box<dyn Error>> {
                     "warnings",
                 ],
             )?;
-            command::cargo(&root, &["--locked", "test", "--workspace"])
+            // Report every failing test program at once; the run still fails if any of them does.
+            command::cargo(
+                &root,
+                &["--locked", "test", "--workspace", "--no-fail-fast"],
+            )
         }
         other => Err(format!("unknown xtask command: {other}").into()),
     }

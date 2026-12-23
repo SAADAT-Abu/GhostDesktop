@@ -7,7 +7,7 @@
 //!    "SDR content brightness" (`DISPLAYCONFIG_SDR_WHITE_LEVEL`, e.g. 200 nits = scRGB 2.5) rather
 //!    than `1.0`;
 //!    the old `DuplicateOutput` / `DuplicateOutput1` that only request BGRA8 get highlight pixels
-//!    >1.0 clipped directly by DXGI,
+//!    above 1.0 clipped directly by DXGI,
 //!    making the picture washed out, overexposed and grey.
 //! 2. lightweight fullscreen triangle `vs_4_0` / `ps_4_0` shaders are compiled through the unified
 //!    safe `win_d3dcompiler` (loading `d3dcompiler_47.dll` only from System32),

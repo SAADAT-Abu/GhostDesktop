@@ -632,8 +632,9 @@ begin
   if (not Exec(
         NetshExe,
         Format(
-          'advfirewall firewall add rule name="%s" dir=in action=allow program="%s" protocol=%s profile=private,domain enable=yes',
-          [RuleName, ProgramPath, Protocol]
+          { Inno Setup reads a line that starts with a bracket as a new section, even in code. }
+          'advfirewall firewall add rule name="%s" dir=in action=allow program="%s" protocol=%s ' +
+          'profile=private,domain enable=yes', [RuleName, ProgramPath, Protocol]
         ),
         '',
         SW_HIDE,

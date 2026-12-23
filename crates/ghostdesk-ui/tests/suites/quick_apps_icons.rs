@@ -1,0 +1,21 @@
+//! Regression tests for icon input constraints. @author kongweiguang
+
+use super::decode_icon;
+use image::{ImageEncoder, codecs::png::PngEncoder};
+
+#[test]
+fn only_valid_32px_png_is_rendered() {
+    assert!(decode_icon(b"invalid png").is_none());
+    for side in [16, 32, 64] {
+        let mut png = Vec::new();
+        PngEncoder::new(&mut png)
+            .write_image(
+                &vec![255; (side * side * 4) as usize],
+                side,
+                side,
+                image::ExtendedColorType::Rgba8,
+            )
+            .unwrap();
+        assert_eq!(decode_icon(&png).is_some(), side == 32);
+    }
+}

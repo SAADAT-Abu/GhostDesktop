@@ -1,0 +1,442 @@
+//! @author kongweiguang
+
+use std::{
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+
+use ghostdesk_application::{
+    AppError,
+    ports::media::{VirtualDisplayHandle, VirtualDisplaySpec},
+};
+use ghostdesk_domain::{SessionId, VirtualDisplayMode};
+use ghostdesk_host::headless_display_guard::HeadlessDisplayGuard;
+use ghostdesk_infrastructure::{
+    DisplayAdapterInfo, DisplayTopologySnapshot, InfraError, PluggedIddSlot,
+    STATE_WATCHDOG_CLI_FLAG, SystemVirtualDisplayPort, VirtualDisplayDriverBackend,
+    VirtualDisplayMountMode, VirtualDisplayOwnerKind, parse_state_watchdog_args,
+};
+use tokio_util::sync::CancellationToken;
+
+#[derive(Default)]
+struct FakeHeadlessHostBackend {
+    create_calls: AtomicUsize,
+    destroy_calls: AtomicUsize,
+    fail_create: AtomicBool,
+    active_handles: Mutex<Vec<VirtualDisplayHandle>>,
+}
+
+impl VirtualDisplayDriverBackend for FakeHeadlessHostBackend {
+    fn enumerate_adapters(&self) -> Result<Vec<DisplayAdapterInfo>, InfraError> {
+        Ok(Vec::new())
+    }
+
+    fn capture_topology_snapshot(&self) -> Result<DisplayTopologySnapshot, InfraError> {
+        Ok(DisplayTopologySnapshot::default())
+    }
+
+    fn create_virtual_display(
+        &self,
+        spec: VirtualDisplaySpec,
+    ) -> Result<VirtualDisplayHandle, InfraError> {
+        let n = self.create_calls.fetch_add(1, Ordering::SeqCst) + 1;
+        if self.fail_create.load(Ordering::SeqCst) {
+            return Err(InfraError::VirtualDisplay {
+                reason: "Simulated headless virtual display mount failure".to_owned(),
+            });
+        }
+        let handle = VirtualDisplayHandle::with_slot_mode(
+            n as u16,
+            spec.slot,
+            VirtualDisplayMode::Extend,
+            format!("slot={};device=\\\\.\\DISPLAY8", spec.slot),
+        );
+        self.active_handles
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(handle.clone());
+        Ok(handle)
+    }
+
+    fn create_virtual_display_in_slot(
+        &self,
+        slot: u8,
+        spec: VirtualDisplaySpec,
+        _mode: VirtualDisplayMountMode,
+        _claimed_devices: &[String],
+    ) -> Result<(VirtualDisplayHandle, Option<PluggedIddSlot>), InfraError> {
+        let mut s = spec;
+        s.slot = slot;
+        Ok((self.create_virtual_display(s)?, None))
+    }
+
+    fn destroy_virtual_display(&self, handle: &VirtualDisplayHandle) -> Result<(), InfraError> {
+        self.destroy_calls.fetch_add(1, Ordering::SeqCst);
+        self.active_handles
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retain(|h| h != handle);
+        Ok(())
+    }
+}
+
+#[test]
+fn headless_host_mount_failure_message_is_clear_and_not_auth_misleading() {
+    let inner = AppError::Media(
+        "Virtual display operation failed: MttVDD PnP device control is not supported on non-Windows platforms".to_owned(),
+    );
+    let mapped = ghostdesk_host::headless_display_guard::map_headless_mount_failure(&inner);
+    let message = mapped.to_string();
+    assert!(
+        message.contains(
+            "The headless host failed to mount the virtual primary display automatically: "
+        ),
+        "should clearly report headless host automatic virtual primary display mount failure: {message}"
+    );
+    assert!(
+        message.contains("MttVDD PnP device control is not supported on non-Windows platforms"),
+        "should preserve readable underlying diagnostic: {message}"
+    );
+    let friendly = ghostdesk_host::shared_peer::format_media_start_failure(&mapped);
+    assert_eq!(
+        friendly,
+        "The host media pipeline failed to start: The headless host failed to mount the virtual primary display automatically: Virtual display operation failed: MttVDD PnP device control is not supported on non-Windows platforms",
+        "final message for viewer should be readable without redundant nested media pipeline error prefix"
+    );
+    assert!(
+        !message.contains("AuthFailed")
+            && !message.contains("Authentication")
+            && !friendly.contains("AuthFailed")
+            && !friendly.contains("Authentication"),
+        "auto-mount failure message must not contain terms misleading as auth failure: {message} / {friendly}"
+    );
+}
+
+#[tokio::test]
+async fn headless_guard_mounts_after_auth_and_reclaims_only_when_idle() {
+    let backend = Arc::new(FakeHeadlessHostBackend::default());
+    let port = Arc::new(SystemVirtualDisplayPort::with_backend(backend.clone()));
+    let guard = HeadlessDisplayGuard::with_reclaim_grace(
+        Some(Arc::clone(&port)),
+        Duration::from_millis(60),
+    );
+
+    let s1 = SessionId::new();
+    assert!(
+        !guard
+            .ensure_display_after_auth(s1, 1920, 1080, 60, true)
+            .await
+            .expect("skip when display present")
+    );
+    assert_eq!(backend.create_calls.load(Ordering::SeqCst), 0);
+
+    assert!(
+        guard
+            .ensure_display_after_auth(s1, 1920, 1080, 60, false)
+            .await
+            .expect("mount s1")
+    );
+    assert_eq!(backend.create_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        port.slot_owner(0).expect("owner"),
+        Some(VirtualDisplayOwnerKind::HeadlessPrimary)
+    );
+
+    let cancel = CancellationToken::new();
+    guard.release_session_and_schedule_reclaim(s1, cancel.clone(), || 1);
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(backend.destroy_calls.load(Ordering::SeqCst), 0);
+
+    let s2 = SessionId::new();
+    assert!(
+        guard
+            .ensure_display_after_auth(s2, 1920, 1080, 60, false)
+            .await
+            .expect("reuse s2")
+    );
+    assert_eq!(backend.create_calls.load(Ordering::SeqCst), 1);
+    guard.release_session_and_schedule_reclaim(s2, cancel, || 0);
+    tokio::time::sleep(Duration::from_millis(140)).await;
+    assert_eq!(backend.destroy_calls.load(Ordering::SeqCst), 1);
+    assert!(port.active_handles().expect("handles").is_empty());
+}
+
+#[tokio::test]
+async fn headless_guard_releases_refs_when_kept_and_reclaims_when_switch_turned_off() {
+    let backend = Arc::new(FakeHeadlessHostBackend::default());
+    let port = Arc::new(SystemVirtualDisplayPort::with_backend(backend.clone()));
+    let guard = HeadlessDisplayGuard::with_reclaim_grace(
+        Some(Arc::clone(&port)),
+        Duration::from_millis(50),
+    );
+
+    let s1 = SessionId::new();
+    assert!(
+        guard
+            .ensure_display_after_auth(s1, 1920, 1080, 60, false)
+            .await
+            .expect("mount s1")
+    );
+    assert_eq!(guard.held_session_count(), 1);
+    assert_eq!(port.headless_session_ref_count().expect("refs"), 1);
+
+    let cancel = CancellationToken::new();
+    guard.release_session_with_policy(s1, true, cancel.clone(), || 0);
+    assert_eq!(guard.held_session_count(), 0);
+    assert_eq!(port.headless_session_ref_count().expect("refs"), 0);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(backend.destroy_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(port.active_handles().expect("handles").len(), 1);
+
+    assert!(guard.schedule_deferred_reclaim_if_idle(cancel, || 0, || false));
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(backend.destroy_calls.load(Ordering::SeqCst), 1);
+    assert!(port.active_handles().expect("handles").is_empty());
+}
+
+#[tokio::test]
+async fn headless_guard_cancels_reclaim_on_reenable_and_handles_concurrent_release_toggle() {
+    let backend = Arc::new(FakeHeadlessHostBackend::default());
+    let port = Arc::new(SystemVirtualDisplayPort::with_backend(backend.clone()));
+    let guard = HeadlessDisplayGuard::with_reclaim_grace(
+        Some(Arc::clone(&port)),
+        Duration::from_millis(80),
+    );
+    let keep_flag = Arc::new(AtomicBool::new(true));
+
+    let s1 = SessionId::new();
+    assert!(
+        guard
+            .ensure_display_after_auth(s1, 1920, 1080, 60, false)
+            .await
+            .expect("mount s1")
+    );
+    let cancel = CancellationToken::new();
+    let keep_for_release = Arc::clone(&keep_flag);
+    guard.release_session_with_keep_probe(
+        s1,
+        move || keep_for_release.load(Ordering::SeqCst),
+        cancel.clone(),
+        || 0,
+    );
+    assert_eq!(guard.held_session_count(), 0);
+
+    keep_flag.store(false, Ordering::SeqCst);
+    let keep_for_sched = Arc::clone(&keep_flag);
+    assert!(guard.schedule_deferred_reclaim_if_idle(
+        cancel.clone(),
+        || 0,
+        move || keep_for_sched.load(Ordering::SeqCst),
+    ));
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    keep_flag.store(true, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(backend.destroy_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(port.active_handles().expect("handles").len(), 1);
+
+    keep_flag.store(false, Ordering::SeqCst);
+    let keep_for_sched2 = Arc::clone(&keep_flag);
+    assert!(guard.schedule_deferred_reclaim_if_idle(
+        cancel.clone(),
+        || 0,
+        move || keep_for_sched2.load(Ordering::SeqCst),
+    ));
+    tokio::time::sleep(Duration::from_millis(140)).await;
+    assert_eq!(backend.destroy_calls.load(Ordering::SeqCst), 1);
+    assert!(port.active_handles().expect("handles").is_empty());
+
+    let s2 = SessionId::new();
+    keep_flag.store(true, Ordering::SeqCst);
+    assert!(
+        guard
+            .ensure_display_after_auth(s2, 1920, 1080, 60, false)
+            .await
+            .expect("mount s2")
+    );
+    keep_flag.store(false, Ordering::SeqCst);
+    let keep_for_race = Arc::clone(&keep_flag);
+    assert!(!guard.schedule_deferred_reclaim_if_idle(
+        cancel.clone(),
+        || 0,
+        move || keep_for_race.load(Ordering::SeqCst),
+    ));
+    let keep_for_rel2 = Arc::clone(&keep_flag);
+    guard.release_session_with_keep_probe(
+        s2,
+        move || keep_for_rel2.load(Ordering::SeqCst),
+        cancel,
+        || 0,
+    );
+    tokio::time::sleep(Duration::from_millis(140)).await;
+    assert_eq!(backend.destroy_calls.load(Ordering::SeqCst), 2);
+    assert!(port.active_handles().expect("handles").is_empty());
+}
+
+#[tokio::test]
+async fn headless_guard_propagates_mount_failure_without_holding_session_ref() {
+    let backend = Arc::new(FakeHeadlessHostBackend::default());
+    backend.fail_create.store(true, Ordering::SeqCst);
+    let port = Arc::new(SystemVirtualDisplayPort::with_backend(backend.clone()));
+    let guard = HeadlessDisplayGuard::with_reclaim_grace(Some(port), Duration::ZERO);
+    let session = SessionId::new();
+
+    let err = guard
+        .ensure_display_after_auth(session, 1920, 1080, 60, false)
+        .await
+        .expect_err("mount failure must propagate rather than silently returning false");
+    assert!(
+        err.to_string()
+            .contains("Simulated headless virtual display mount failure"),
+        "error should preserve readable underlying diagnostic: {err}"
+    );
+    assert_eq!(guard.held_session_count(), 0);
+    assert_eq!(backend.destroy_calls.load(Ordering::SeqCst), 0);
+
+    guard.release_session_and_schedule_reclaim(session, CancellationToken::new(), || 0);
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert_eq!(
+        backend.destroy_calls.load(Ordering::SeqCst),
+        0,
+        "session that failed to mount must not accidentally trigger unmount on release"
+    );
+}
+
+async fn assert_off_reclaims_once(
+    guard: &HeadlessDisplayGuard,
+    cancel: CancellationToken,
+    keep: Arc<AtomicBool>,
+    backend: &FakeHeadlessHostBackend,
+    port: &SystemVirtualDisplayPort,
+) {
+    assert_eq!(backend.destroy_calls.load(Ordering::SeqCst), 0);
+    let finished = CancellationToken::new();
+    let completion = finished.clone().drop_guard();
+    let scheduled = guard.schedule_deferred_reclaim_if_idle(
+        cancel,
+        move || {
+            let _until_task_exit = &completion;
+            0
+        },
+        move || keep.load(Ordering::SeqCst),
+    );
+    assert!(
+        scheduled,
+        "disabling keep-alive must not miss the epoch being backfilled by an expiring probe"
+    );
+    tokio::time::timeout(Duration::from_secs(5), finished.cancelled())
+        .await
+        .expect("reclaim task");
+    assert_eq!(backend.destroy_calls.load(Ordering::SeqCst), 1);
+    assert!(port.active_handles().expect("handles").is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn off_during_expiry_probe_schedules_reclaim_without_retry() {
+    use std::sync::mpsc;
+
+    let backend = Arc::new(FakeHeadlessHostBackend::default());
+    let port = Arc::new(SystemVirtualDisplayPort::with_backend(backend.clone()));
+    let guard = HeadlessDisplayGuard::with_reclaim_grace(Some(port.clone()), Duration::ZERO);
+    let session = SessionId::new();
+    assert!(
+        guard
+            .ensure_display_after_auth(session, 1920, 1080, 60, false)
+            .await
+            .expect("mount")
+    );
+
+    let cancel = CancellationToken::new();
+    let keep = Arc::new(AtomicBool::new(false));
+    let probe = keep.clone();
+    let (read_on, expiry) = mpsc::sync_channel(0);
+    guard.release_session_with_keep_probe(
+        session,
+        move || {
+            let snapshot = probe.swap(true, Ordering::SeqCst);
+            if snapshot {
+                let (switch_off, switched_off) = mpsc::sync_channel(0);
+                read_on.send(switch_off).expect("signal expiry");
+                switched_off
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("switch off during expiry");
+            }
+            snapshot
+        },
+        cancel.clone(),
+        || 0,
+    );
+    let switch_off = expiry.recv_timeout(Duration::from_secs(5)).expect("expiry");
+    keep.store(false, Ordering::SeqCst);
+    switch_off.send(()).expect("switch off");
+    assert_off_reclaims_once(&guard, cancel, keep, &backend, &port).await;
+}
+
+#[test]
+fn reconnect_keeps_latest_reclaim_epoch_in_either_expiry_order() {
+    for (order, keep_when_old_expires) in [([0, 1], true), ([1, 0], true), ([1, 0], false)] {
+        let backend = Arc::new(FakeHeadlessHostBackend::default());
+        let port = Arc::new(SystemVirtualDisplayPort::with_backend(backend.clone()));
+        let guard = HeadlessDisplayGuard::with_reclaim_grace(Some(port.clone()), Duration::ZERO);
+        let timers = [(); 2].map(|_| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .expect("timer runtime")
+        });
+        let keep = Arc::new(AtomicBool::new(false));
+        let cancel = CancellationToken::new();
+        let finished = [(); 2].map(|_| CancellationToken::new());
+        for (timer, done) in timers.iter().zip(&finished) {
+            let session = SessionId::new();
+            assert!(
+                timers[1]
+                    .block_on(guard.ensure_display_after_auth(session, 1920, 1080, 60, false))
+                    .expect("mount")
+            );
+            let _entered = timer.enter();
+            let keep = keep.clone();
+            let completion = done.clone().drop_guard();
+            guard.release_session_with_keep_probe(
+                session,
+                move || {
+                    let _until_task_exit = &completion;
+                    keep.load(Ordering::SeqCst)
+                },
+                cancel.clone(),
+                || 0,
+            );
+        }
+        for index in order {
+            keep.store(index == 1 || keep_when_old_expires, Ordering::SeqCst);
+            timers[index].block_on(async {
+                tokio::time::timeout(Duration::from_secs(5), finished[index].cancelled())
+                    .await
+                    .expect("expiry");
+            });
+        }
+        keep.store(false, Ordering::SeqCst);
+        timers[1].block_on(assert_off_reclaims_once(
+            &guard, cancel, keep, &backend, &port,
+        ));
+    }
+}
+
+#[test]
+fn host_state_watchdog_cli_args_parse_correctly() {
+    assert!(parse_state_watchdog_args(["ghostdesk-host.exe", "--service"]).is_none());
+    let parsed = parse_state_watchdog_args([
+        "ghostdesk-host.exe",
+        STATE_WATCHDOG_CLI_FLAG,
+        "9001",
+        r"C:\ProgramData\GhostDesk\host",
+    ])
+    .expect("watchdog args");
+    assert_eq!(parsed.parent_pid, 9001);
+    assert_eq!(
+        parsed.state_dir,
+        std::path::PathBuf::from(r"C:\ProgramData\GhostDesk\host")
+    );
+}

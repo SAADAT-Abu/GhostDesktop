@@ -1,0 +1,1271 @@
+//! @author kongweiguang
+
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use ed25519_dalek::{Signer, SigningKey};
+use ghostdesk_infrastructure::updater::{
+    ALLOWED_DOWNLOAD_URL_PREFIX, CurrentInstallKind, PreparedUpdatePayload, SignedEnvelopeV1,
+    UpdateArchiveFormat, UpdateManifestV1, UpdatePlatformAsset, WINDOWS_INNO_APP_MUTEX,
+    cleanup_stale_update_files, decode_windows_registry_dir, detect_linux_install_kind,
+    detect_macos_install_kind, detect_windows_install_kind, download_and_verify_archive,
+    fetch_signed_manifest, open_url_in_browser, parse_and_validate_manifest,
+    parse_and_verify_envelope, prepare_update_payload, render_windows_installer_script,
+    resolve_macos_app_bundle_path, unix_relaunch_wait_script, verifying_key_from_base64,
+};
+use sha2::{Digest, Sha256};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+};
+
+fn test_signing_key(seed: u8) -> SigningKey {
+    SigningKey::from_bytes(&[seed; 32])
+}
+
+fn sign_payload_envelope(key: &SigningKey, payload_bytes: &[u8]) -> Vec<u8> {
+    let signature = key.sign(payload_bytes);
+    let envelope = SignedEnvelopeV1 {
+        schema_version: 1,
+        algorithm: "Ed25519".to_owned(),
+        payload: STANDARD.encode(payload_bytes),
+        signature: STANDARD.encode(signature.to_bytes()),
+    };
+    serde_json::to_vec(&envelope).expect("serialize envelope")
+}
+
+fn sha256_hex(data: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(data);
+    hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn sample_manifest(version: &str, paused: bool, prefix: &str, artifact_bytes: &[u8]) -> Vec<u8> {
+    let tag = format!("v{version}");
+    let digest = sha256_hex(artifact_bytes);
+    let size = artifact_bytes.len() as u64;
+    let mut platforms = BTreeMap::new();
+    platforms.insert(
+        "windows-x86_64".to_owned(),
+        UpdatePlatformAsset {
+            url: format!("{prefix}/{tag}/GhostDesk-{tag}-windows-x86_64-setup.exe"),
+            sha256: digest.clone(),
+            size,
+            archive_format: "windows-setup-exe".to_owned(),
+        },
+    );
+    platforms.insert(
+        "macos-aarch64".to_owned(),
+        UpdatePlatformAsset {
+            url: format!("{prefix}/{tag}/GhostDesk-{tag}-macos-aarch64.app.tar.gz"),
+            sha256: digest.clone(),
+            size,
+            archive_format: "macos-app-tar-gz".to_owned(),
+        },
+    );
+    platforms.insert(
+        "macos-x86_64".to_owned(),
+        UpdatePlatformAsset {
+            url: format!("{prefix}/{tag}/GhostDesk-{tag}-macos-x86_64.app.tar.gz"),
+            sha256: digest.clone(),
+            size,
+            archive_format: "macos-app-tar-gz".to_owned(),
+        },
+    );
+    platforms.insert(
+        "linux-x86_64".to_owned(),
+        UpdatePlatformAsset {
+            url: format!("{prefix}/{tag}/GhostDesk-{tag}-linux-x86_64.AppImage"),
+            sha256: digest,
+            size,
+            archive_format: "linux-app-image".to_owned(),
+        },
+    );
+
+    let manifest = UpdateManifestV1 {
+        schema_version: 1,
+        app: "ghostdesk".to_owned(),
+        version: version.to_owned(),
+        release_tag: tag,
+        published_at: "2026-12-05T10:00:00Z".to_owned(),
+        notes: "Upgraded to four-platform native updatable installer packages".to_owned(),
+        paused,
+        platforms,
+    };
+    serde_json::to_vec(&manifest).expect("serialize manifest")
+}
+
+#[test]
+fn signed_envelope_verifies_valid_signature_and_rejects_tampering() {
+    let signing_key = test_signing_key(7);
+    let pub_b64 = STANDARD.encode(signing_key.verifying_key().to_bytes());
+    let verifying_key = verifying_key_from_base64(&pub_b64).expect("parse pubkey");
+
+    let payload = br#"{"schema_version":1,"app":"ghostdesk"}"#;
+    let raw_envelope = sign_payload_envelope(&signing_key, payload);
+    let verified = parse_and_verify_envelope(&raw_envelope, &verifying_key).expect("verify ok");
+    assert_eq!(verified.raw_payload.as_ref(), payload);
+
+    let mut tampered: SignedEnvelopeV1 = serde_json::from_slice(&raw_envelope).unwrap();
+    tampered.payload = STANDARD.encode(br#"{"schema_version":1,"app":"evil"}"#);
+    let tampered_bytes = serde_json::to_vec(&tampered).unwrap();
+    assert!(parse_and_verify_envelope(&tampered_bytes, &verifying_key).is_err());
+
+    let wrong_key = test_signing_key(9).verifying_key();
+    assert!(parse_and_verify_envelope(&raw_envelope, &wrong_key).is_err());
+}
+
+#[test]
+fn manifest_policy_enforces_semver_pause_formats_and_url_allowlist() {
+    let artifact = b"MZ-dummy-installer-content";
+    let prefix = ALLOWED_DOWNLOAD_URL_PREFIX.trim_end_matches('/');
+
+    let newer = sample_manifest("0.2.0", false, prefix, artifact);
+    let win = parse_and_validate_manifest(&newer, "0.1.1", "windows-x86_64", prefix)
+        .expect("valid win manifest")
+        .expect("should offer 0.2.0");
+    assert_eq!(win.version, "0.2.0");
+    assert_eq!(win.archive_format, UpdateArchiveFormat::WindowsSetupExe);
+
+    let mac = parse_and_validate_manifest(&newer, "0.1.1", "macos-aarch64", prefix)
+        .expect("valid mac manifest")
+        .expect("should offer 0.2.0");
+    assert_eq!(mac.archive_format, UpdateArchiveFormat::MacosAppTarGz);
+
+    let mac_x64 = parse_and_validate_manifest(&newer, "0.1.1", "macos-x86_64", prefix)
+        .expect("valid mac intel manifest")
+        .expect("should offer 0.2.0");
+    assert_eq!(mac_x64.archive_format, UpdateArchiveFormat::MacosAppTarGz);
+
+    let linux = parse_and_validate_manifest(&newer, "0.1.1", "linux-x86_64", prefix)
+        .expect("valid linux manifest")
+        .expect("should offer 0.2.0");
+    assert_eq!(linux.archive_format, UpdateArchiveFormat::LinuxAppImage);
+
+    assert!(
+        parse_and_validate_manifest(&newer, "0.2.0", "windows-x86_64", prefix)
+            .expect("same version ok")
+            .is_none()
+    );
+    assert!(
+        parse_and_validate_manifest(&newer, "0.3.0", "windows-x86_64", prefix)
+            .expect("older version ok")
+            .is_none()
+    );
+
+    let paused = sample_manifest("0.2.0", true, prefix, artifact);
+    assert!(
+        parse_and_validate_manifest(&paused, "0.1.1", "windows-x86_64", prefix)
+            .expect("paused ok")
+            .is_none()
+    );
+
+    let evil = sample_manifest("0.2.0", false, "https://evil.example.com/dl", artifact);
+    assert!(parse_and_validate_manifest(&evil, "0.1.1", "windows-x86_64", prefix).is_err());
+
+    let mut mismatch: UpdateManifestV1 = serde_json::from_slice(&newer).unwrap();
+    mismatch
+        .platforms
+        .get_mut("windows-x86_64")
+        .unwrap()
+        .archive_format = "linux-app-image".to_owned();
+    let mismatch_bytes = serde_json::to_vec(&mismatch).unwrap();
+    assert!(
+        parse_and_validate_manifest(&mismatch_bytes, "0.1.1", "windows-x86_64", prefix).is_err()
+    );
+
+    let mut legacy_zip: UpdateManifestV1 = serde_json::from_slice(&newer).unwrap();
+    legacy_zip
+        .platforms
+        .get_mut("windows-x86_64")
+        .unwrap()
+        .archive_format = "zip".to_owned();
+    let legacy_zip_bytes = serde_json::to_vec(&legacy_zip).unwrap();
+    assert!(
+        parse_and_validate_manifest(&legacy_zip_bytes, "0.1.1", "windows-x86_64", prefix).is_err()
+    );
+}
+
+#[test]
+fn install_kind_detection_handles_windows_inno_macos_bundle_and_linux_deb_vs_appimage() {
+    let temp = tempfile::tempdir().expect("tempdir");
+
+    assert_eq!(WINDOWS_INNO_APP_MUTEX, r"Global\GhostDesk_Running_Mutex");
+
+    let machine_dir = temp.path().join("Program Files").join("GhostDesk");
+    fs::create_dir_all(&machine_dir).unwrap();
+    let machine_exe = machine_dir.join("GhostDesk.exe");
+    fs::write(&machine_exe, b"MZ").unwrap();
+    let detected_machine = detect_windows_install_kind(&machine_exe, Some(&machine_dir), None);
+    assert!(matches!(
+        detected_machine,
+        CurrentInstallKind::WindowsInnoMachine { .. }
+    ));
+    assert!(detected_machine.can_self_install());
+
+    let legacy_user_dir = temp
+        .path()
+        .join("LocalAppData")
+        .join("Programs")
+        .join("GhostDesk");
+    fs::create_dir_all(&legacy_user_dir).unwrap();
+    let legacy_user_exe = legacy_user_dir.join("GhostDesk.exe");
+    fs::write(&legacy_user_exe, b"MZ").unwrap();
+    let detected_legacy =
+        detect_windows_install_kind(&legacy_user_exe, Some(&machine_dir), Some(&legacy_user_dir));
+    assert!(matches!(
+        detected_legacy,
+        CurrentInstallKind::WindowsInnoLegacyUser { .. }
+    ));
+    assert!(detected_legacy.can_self_install());
+
+    let detected_prefer_machine =
+        detect_windows_install_kind(&machine_exe, Some(&machine_dir), Some(&machine_dir));
+    assert!(matches!(
+        detected_prefer_machine,
+        CurrentInstallKind::WindowsInnoMachine { .. }
+    ));
+
+    let dev_dir = temp.path().join("target").join("debug");
+    fs::create_dir_all(&dev_dir).unwrap();
+    let dev_exe = dev_dir.join("ghostdesk-desktop.exe");
+    fs::write(&dev_exe, b"MZ").unwrap();
+    let detected_dev =
+        detect_windows_install_kind(&dev_exe, Some(&machine_dir), Some(&legacy_user_dir));
+    assert!(matches!(
+        detected_dev,
+        CurrentInstallKind::ManualOnly { .. }
+    ));
+    assert!(!detected_dev.can_self_install());
+    assert!(
+        detected_dev
+            .manual_update_reason()
+            .is_some_and(|reason| reason.contains("official installer"))
+    );
+
+    let quoted: Vec<u16> = "\"C:\\Program Files\\GhostDesk\\\"\0"
+        .encode_utf16()
+        .collect();
+    assert_eq!(
+        decode_windows_registry_dir(&quoted),
+        Some(Path::new(r"C:\Program Files\GhostDesk\").to_path_buf())
+    );
+    let broken_quote: Vec<u16> = "\"C:\\broken\0".encode_utf16().collect();
+    assert_eq!(decode_windows_registry_dir(&broken_quote), None);
+
+    let mac_bundle = temp.path().join("Apps").join("GhostDesk.app");
+    let mac_exe = mac_bundle.join("Contents").join("MacOS").join("GhostDesk");
+    fs::create_dir_all(mac_exe.parent().unwrap()).unwrap();
+    fs::write(&mac_exe, b"macho").unwrap();
+    assert_eq!(
+        resolve_macos_app_bundle_path(&mac_exe),
+        Some(mac_bundle.clone())
+    );
+    assert_eq!(
+        detect_macos_install_kind(&mac_exe),
+        CurrentInstallKind::MacosAppBundle {
+            bundle_path: mac_bundle
+        }
+    );
+
+    let appimage_file = temp.path().join("GhostDesk-v0.1.1-linux-x86_64.AppImage");
+    fs::write(&appimage_file, b"\x7fELF").unwrap();
+    assert_eq!(
+        detect_linux_install_kind(
+            Path::new("/tmp/.mount_GhostDesk/usr/bin/ghostdesk"),
+            Some(&appimage_file)
+        ),
+        CurrentInstallKind::LinuxAppImage {
+            appimage_path: appimage_file
+        }
+    );
+    let deb_kind = detect_linux_install_kind(Path::new("/usr/bin/ghostdesk"), None);
+    assert!(!deb_kind.can_self_install());
+    assert!(
+        deb_kind
+            .manual_update_reason()
+            .is_some_and(|reason| reason.contains("DEB"))
+    );
+}
+
+#[test]
+fn prepare_payload_validates_pe_and_elf_magic_headers_and_renders_installer_script() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let prefix = ALLOWED_DOWNLOAD_URL_PREFIX.trim_end_matches('/');
+
+    let valid_pe = b"MZ\x90\x00fake-inno-setup";
+    let win_manifest = sample_manifest("0.2.0", false, prefix, valid_pe);
+    let win_release = parse_and_validate_manifest(&win_manifest, "0.1.1", "windows-x86_64", prefix)
+        .unwrap()
+        .unwrap();
+    let win_file = temp.path().join("setup.exe");
+    fs::write(&win_file, valid_pe).unwrap();
+    let prepared = prepare_update_payload(&win_file, &win_release, temp.path()).expect("valid PE");
+    assert!(matches!(
+        prepared,
+        PreparedUpdatePayload::WindowsInstaller { .. }
+    ));
+
+    let bad_pe_file = temp.path().join("bad-setup.exe");
+    fs::write(&bad_pe_file, b"<html>not-an-exe</html>").unwrap();
+    assert!(prepare_update_payload(&bad_pe_file, &win_release, temp.path()).is_err());
+
+    let valid_elf = b"\x7fELF\x02\x01\x01\x00fake-appimage";
+    let linux_manifest = sample_manifest("0.2.0", false, prefix, valid_elf);
+    let linux_release =
+        parse_and_validate_manifest(&linux_manifest, "0.1.1", "linux-x86_64", prefix)
+            .unwrap()
+            .unwrap();
+    let elf_file = temp.path().join("GhostDesk.AppImage");
+    fs::write(&elf_file, valid_elf).unwrap();
+    let prepared_linux =
+        prepare_update_payload(&elf_file, &linux_release, temp.path()).expect("valid ELF");
+    assert!(matches!(
+        prepared_linux,
+        PreparedUpdatePayload::LinuxAppImage { .. }
+    ));
+
+    let machine_script = render_windows_installer_script(
+        4242,
+        Path::new(r"C:\tmp\setup.exe"),
+        Path::new(r"C:\tmp\staging"),
+        Path::new(r"C:\Program Files\GhostDesk\GhostDesk.exe"),
+        Some(Path::new(r"C:\Program Files\GhostDesk\")),
+        Some(Path::new(r"C:\tmp\updates\last-install.log")),
+    );
+    assert!(machine_script.contains("$psi.UseShellExecute = $true"));
+    assert!(machine_script.contains("$psi.Verb = 'runas'"));
+    assert!(machine_script.contains("[System.Diagnostics.Process]::Start($psi)"));
+    assert!(machine_script.contains("'/SILENT'"));
+    assert!(!machine_script.contains("'/VERYSILENT'"));
+    assert!(machine_script.contains("'/SUPPRESSMSGBOXES'"));
+    assert!(machine_script.contains("'/NORESTART'"));
+    assert!(machine_script.contains("'/SP-'"));
+    assert!(machine_script.contains("'/CLOSEAPPLICATIONS'"));
+    assert!(!machine_script.contains("'/RELAUNCH'"));
+    assert!(machine_script.contains("Decode-Utf8Base64"));
+    assert!(machine_script.contains("Remove-Item -LiteralPath $installLog"));
+    assert!(machine_script.contains("$proc.WaitForExit()"));
+    assert!(machine_script.contains("return $proc.ExitCode"));
+    assert!(
+        machine_script.contains("Start-Process -FilePath $relaunchExe -WorkingDirectory $workDir")
+    );
+    assert!(
+        machine_script
+            .contains("Start-Process -FilePath $fallbackExe -WorkingDirectory $fallbackDir")
+    );
+
+    let legacy_migrate_script = render_windows_installer_script(
+        4242,
+        Path::new(r"C:\tmp\setup.exe"),
+        Path::new(r"C:\tmp\staging"),
+        Path::new(r"C:\Users\demo\AppData\Local\Programs\GhostDesk\GhostDesk.exe"),
+        None,
+        None,
+    );
+    assert!(legacy_migrate_script.contains("$psi.Verb = 'runas'"));
+    assert!(legacy_migrate_script.contains("'/SILENT'"));
+    assert!(!legacy_migrate_script.contains("'/RELAUNCH'"));
+    assert!(legacy_migrate_script.contains("$proc.WaitForExit()"));
+    assert!(legacy_migrate_script.contains("$installDir = ''"));
+    assert!(!legacy_migrate_script.contains("$installLog ="));
+    assert!(
+        legacy_migrate_script
+            .contains("Start-Process -FilePath $relaunchExe -WorkingDirectory $workDir")
+    );
+    assert!(
+        legacy_migrate_script
+            .contains("Start-Process -FilePath $fallbackExe -WorkingDirectory $fallbackDir")
+    );
+
+    let mac_relaunch = unix_relaunch_wait_script(true);
+    assert!(mac_relaunch.contains("kill -0 \"$1\""));
+    assert!(mac_relaunch.contains("exec open -n \"$2\""));
+    let linux_relaunch = unix_relaunch_wait_script(false);
+    assert!(linux_relaunch.contains("kill -0 \"$1\""));
+    assert!(linux_relaunch.contains("exec \"$2\""));
+}
+
+#[test]
+fn prepare_macos_app_tar_gz_validates_bundle_structure_and_rejects_incomplete_bundle() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let prefix = ALLOWED_DOWNLOAD_URL_PREFIX.trim_end_matches('/');
+
+    let good_src = temp.path().join("good-src");
+    let good_app = good_src.join("GhostDesk.app");
+    fs::create_dir_all(good_app.join("Contents/MacOS")).unwrap();
+    fs::write(good_app.join("Contents/Info.plist"), b"<plist/>").unwrap();
+    fs::write(good_app.join("Contents/MacOS/GhostDesk"), b"macho").unwrap();
+    fs::write(
+        good_app.join("Contents/MacOS/ghostdesk-host"),
+        b"macho-host",
+    )
+    .unwrap();
+    let good_tar = temp.path().join("good.app.tar.gz");
+    let status = std::process::Command::new("tar")
+        .args(["-czf"])
+        .arg(&good_tar)
+        .args(["-C"])
+        .arg(&good_src)
+        .arg("GhostDesk.app")
+        .status()
+        .expect("invoke tar");
+    assert!(status.success(), "tar create good.app.tar.gz must succeed");
+
+    let good_bytes = fs::read(&good_tar).unwrap();
+    let mac_manifest = sample_manifest("0.2.0", false, prefix, &good_bytes);
+    let mac_release = parse_and_validate_manifest(&mac_manifest, "0.1.1", "macos-aarch64", prefix)
+        .unwrap()
+        .unwrap();
+    let staging = temp.path().join("staging-good");
+    fs::create_dir_all(&staging).unwrap();
+    let prepared =
+        prepare_update_payload(&good_tar, &mac_release, &staging).expect("valid macOS app tar.gz");
+    assert!(matches!(
+        prepared,
+        PreparedUpdatePayload::MacosAppBundle { .. }
+    ));
+
+    let mac_x64_release =
+        parse_and_validate_manifest(&mac_manifest, "0.1.1", "macos-x86_64", prefix)
+            .unwrap()
+            .unwrap();
+    let staging_x64 = temp.path().join("staging-good-x64");
+    fs::create_dir_all(&staging_x64).unwrap();
+    let prepared_x64 = prepare_update_payload(&good_tar, &mac_x64_release, &staging_x64)
+        .expect("valid macOS Intel app tar.gz");
+    assert!(matches!(
+        prepared_x64,
+        PreparedUpdatePayload::MacosAppBundle { .. }
+    ));
+
+    let bad_src = temp.path().join("bad-src");
+    let bad_app = bad_src.join("GhostDesk.app");
+    fs::create_dir_all(bad_app.join("Contents/MacOS")).unwrap();
+    fs::write(bad_app.join("Contents/MacOS/GhostDesk"), b"macho").unwrap();
+    let bad_tar = temp.path().join("bad.app.tar.gz");
+    let bad_status = std::process::Command::new("tar")
+        .args(["-czf"])
+        .arg(&bad_tar)
+        .args(["-C"])
+        .arg(&bad_src)
+        .arg("GhostDesk.app")
+        .status()
+        .expect("invoke tar");
+    assert!(bad_status.success());
+
+    let bad_staging = temp.path().join("staging-bad");
+    fs::create_dir_all(&bad_staging).unwrap();
+    assert!(prepare_update_payload(&bad_tar, &mac_release, &bad_staging).is_err());
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_app_mutex_guard_creates_and_releases_named_kernel_mutex() {
+    use ghostdesk_infrastructure::updater::acquire_windows_named_mutex;
+
+    let unique_name = format!("Global\\GhostDesk_Test_Mutex_{}", uuid::Uuid::new_v4());
+    let guard = acquire_windows_named_mutex(&unique_name).expect("create global named mutex");
+    let second = acquire_windows_named_mutex(&unique_name).expect("reopen existing global mutex");
+    drop(second);
+    drop(guard);
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_rejects_portable_binary_self_replacement() {
+    use ghostdesk_infrastructure::updater::{
+        ExtractedUpdatePayload, apply_extracted_update_and_relaunch,
+    };
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let exe = temp.path().join("GhostDesk.exe");
+    fs::write(&exe, b"MZ").unwrap();
+    let payload = ExtractedUpdatePayload {
+        version: "0.2.0".to_owned(),
+        release_tag: "v0.2.0".to_owned(),
+        staging_dir: temp.path().join("staging"),
+        desktop_binary: temp.path().join("new.exe"),
+        host_binary: None,
+    };
+    let err = apply_extracted_update_and_relaunch(&payload, &exe, temp.path())
+        .expect_err("Windows must reject portable binary self replacement");
+    assert!(err.to_string().contains("administrator installer"));
+}
+
+#[cfg(windows)]
+fn exited_windows_child_pid() -> u32 {
+    use std::os::windows::process::CommandExt;
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let mut child = std::process::Command::new("cmd.exe")
+        .args(["/C", "exit", "0"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .expect("spawn short-lived cmd");
+    let pid = child.id();
+    let _ = child.wait();
+    pid
+}
+
+#[cfg(windows)]
+fn wait_until_condition(timeout: std::time::Duration, predicate: impl Fn() -> bool) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    while std::time::Instant::now() < deadline {
+        if predicate() {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    predicate()
+}
+
+#[cfg(windows)]
+fn instrument_script_without_uac_modal(
+    production_script: &str,
+    runas_record_path: &Path,
+    relaunch_record_path: &Path,
+) -> String {
+    let runas_rec = runas_record_path.to_string_lossy().replace('\'', "''");
+    let relaunch_rec = relaunch_record_path.to_string_lossy().replace('\'', "''");
+    format!(
+        r#"function Invoke-GhostDeskElevatedSetup {{
+    param([string]$FilePath, [string]$Arguments)
+    Set-Content -LiteralPath '{runas_rec}' -Value "RunAs|$FilePath" -Encoding UTF8
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $FilePath
+    $psi.Arguments = $Arguments
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $p = [System.Diagnostics.Process]::Start($psi)
+    $p.WaitForExit()
+    $code = $p.ExitCode
+    $p.Dispose()
+    return $code
+}}
+function Start-Process {{
+    param([string]$FilePath, [string]$Verb, [string]$WorkingDirectory, [string[]]$ArgumentList, [switch]$Wait, [switch]$PassThru)
+    Set-Content -LiteralPath '{relaunch_rec}' -Value "$Verb|$FilePath" -Encoding UTF8
+    if ($FilePath.EndsWith('.cmd')) {{
+        Microsoft.PowerShell.Management\Start-Process -FilePath $FilePath -WindowStyle Hidden -Wait | Out-Null
+    }}
+}}
+{production_script}"#
+    )
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_installer_helper_executes_script_with_unicode_paths_and_cleans_up() {
+    use std::time::Duration;
+
+    use ghostdesk_infrastructure::updater::spawn_windows_powershell_apply_script;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let unicode_root = temp.path().join("Update Café Test");
+    let updates_root = unicode_root.join("updates");
+    let staging_dir = updates_root.join("staging").join("0.1.4-run");
+    let install_dir = unicode_root.join("Program Files").join("GhostDesk");
+    fs::create_dir_all(&staging_dir).unwrap();
+    fs::create_dir_all(&install_dir).unwrap();
+
+    let args_marker = temp.path().join("installer-args.txt");
+    let runas_marker = temp.path().join("runas-call.txt");
+    let relaunch_marker = temp.path().join("relaunch-call.txt");
+    let fallback_marker = temp.path().join("fallback-ran.txt");
+    let fake_setup = staging_dir.join("fake-setup.cmd");
+    let fake_fallback = install_dir.join("fallback.cmd");
+    let installed_exe = install_dir.join("GhostDesk.exe");
+    fs::write(&installed_exe, b"MZ-new").unwrap();
+
+    fs::write(
+        &fake_setup,
+        format!(
+            "@echo off\r\nchcp 65001 >nul\r\necho %* > \"{}\"\r\nexit /b 0\r\n",
+            args_marker.display()
+        ),
+    )
+    .unwrap();
+    fs::write(
+        &fake_fallback,
+        format!(
+            "@echo off\r\nchcp 65001 >nul\r\necho fallback > \"{}\"\r\nexit /b 0\r\n",
+            fallback_marker.display()
+        ),
+    )
+    .unwrap();
+
+    let install_log = updates_root.join("last-install.log");
+    fs::write(&install_log, "stale log from previous failed run").unwrap();
+    let target_pid = exited_windows_child_pid();
+    let prod_script = render_windows_installer_script(
+        target_pid,
+        &fake_setup,
+        &staging_dir,
+        &fake_fallback,
+        Some(&install_dir),
+        Some(&install_log),
+    );
+    let instrumented =
+        instrument_script_without_uac_modal(&prod_script, &runas_marker, &relaunch_marker);
+
+    let mut child = spawn_windows_powershell_apply_script(&updates_root, target_pid, &instrumented)
+        .expect("spawn installer helper");
+    let status = child.wait().expect("wait helper powershell");
+    assert!(status.success(), "helper powershell should exit 0");
+
+    assert!(
+        wait_until_condition(Duration::from_secs(5), || args_marker.is_file()),
+        "coordinator script must execute and launch installer (must not be silently skipped due to DETACHED_PROCESS)"
+    );
+    let runas_call = fs::read_to_string(&runas_marker).expect("read runas call");
+    assert!(
+        runas_call
+            .trim_start_matches('\u{feff}')
+            .starts_with("RunAs|"),
+        "installer must be launched with -Verb RunAs, got={runas_call}"
+    );
+    let captured_args = fs::read_to_string(&args_marker).expect("read installer args");
+    assert!(captured_args.contains("/SILENT"), "args={captured_args}");
+    assert!(!captured_args.contains("/RELAUNCH"), "args={captured_args}");
+    assert!(
+        captured_args.contains(&format!("/DIR=\"{}\"", install_dir.display())),
+        "install dir with spaces and Unicode must be passed intact to /DIR, got={captured_args}"
+    );
+    assert!(
+        captured_args.contains(&format!("/LOG=\"{}\"", install_log.display())),
+        "diagnostic log path must be passed to installer via /LOG, got={captured_args}"
+    );
+    let relaunch_call = fs::read_to_string(&relaunch_marker).expect("read relaunch call");
+    assert_eq!(
+        relaunch_call.trim_start_matches('\u{feff}').trim(),
+        format!("|{}", installed_exe.display()),
+        "must relaunch $installDir\\GhostDesk.exe unelevated as normal user on success"
+    );
+    assert!(
+        !fallback_marker.exists(),
+        "must never trigger fallback when installer returns 0 and new GhostDesk.exe is found"
+    );
+    assert!(
+        wait_until_condition(Duration::from_secs(3), || !install_log.exists()),
+        "must clean up last-install.log after successful install (exit code 0)"
+    );
+    assert!(
+        wait_until_condition(Duration::from_secs(3), || !staging_dir.exists()),
+        "must clean up staging directory after install coordination completes"
+    );
+    let leftover_scripts: Vec<_> = fs::read_dir(updates_root.join("apply"))
+        .expect("read apply dir")
+        .flatten()
+        .collect();
+    assert!(
+        leftover_scripts.is_empty(),
+        "must delete temporary .ps1 script after install coordination completes, leftover={leftover_scripts:?}"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_installer_helper_relaunches_fallback_when_installer_fails() {
+    use std::time::Duration;
+
+    use ghostdesk_infrastructure::updater::{
+        spawn_windows_powershell_apply_script, take_last_update_failure_notice,
+    };
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let unicode_root = temp.path().join("Fallback Café Test");
+    let updates_root = unicode_root.join("updates");
+    let staging_dir = updates_root.join("staging").join("0.1.4-fail");
+    let install_dir = unicode_root.join("Program Files").join("GhostDesk");
+    fs::create_dir_all(&staging_dir).unwrap();
+    fs::create_dir_all(&install_dir).unwrap();
+
+    let runas_marker = temp.path().join("runas-fail.txt");
+    let relaunch_marker = temp.path().join("relaunch-fail.txt");
+    let fallback_marker = temp.path().join("fallback-after-fail.txt");
+    let fake_setup = staging_dir.join("fake-fail-setup.cmd");
+    let fake_fallback = install_dir.join("fallback.cmd");
+
+    let install_log = updates_root.join("last-install.log");
+    fs::write(&install_log, "stale previous log").unwrap();
+    fs::write(&fake_setup, "@echo off\r\nexit /b 5\r\n").unwrap();
+    fs::write(
+        &fake_fallback,
+        format!(
+            "@echo off\r\nchcp 65001 >nul\r\necho recovered > \"{}\"\r\nexit /b 0\r\n",
+            fallback_marker.display()
+        ),
+    )
+    .unwrap();
+
+    let target_pid = exited_windows_child_pid();
+    let prod_script = render_windows_installer_script(
+        target_pid,
+        &fake_setup,
+        &staging_dir,
+        &fake_fallback,
+        Some(&install_dir),
+        Some(&install_log),
+    );
+    let instrumented =
+        instrument_script_without_uac_modal(&prod_script, &runas_marker, &relaunch_marker);
+
+    let mut child = spawn_windows_powershell_apply_script(&updates_root, target_pid, &instrumented)
+        .expect("spawn installer helper");
+    let status = child.wait().expect("wait helper powershell");
+    assert!(status.success());
+
+    assert!(
+        wait_until_condition(Duration::from_secs(5), || fallback_marker.is_file()),
+        "must automatically launch fallback to restore app when installer fails or is cancelled (non-zero exit)"
+    );
+    let log_content = fs::read_to_string(&install_log)
+        .expect("must write exit code summary when install fails without Inno log");
+    assert!(
+        !log_content.contains("stale previous log") && log_content.contains("code 5"),
+        "must clear old log before launch and record current exit code on failure, got={log_content}"
+    );
+    let failure_notice = take_last_update_failure_notice(&updates_root)
+        .expect("must write one-shot readable last-update-error.txt on failure");
+    assert!(failure_notice.contains('5'), "notice={failure_notice}");
+    assert!(take_last_update_failure_notice(&updates_root).is_none());
+    assert!(
+        wait_until_condition(Duration::from_secs(3), || !staging_dir.exists()),
+        "must also clean up staging directory after fallback on failure"
+    );
+    let leftover_scripts: Vec<_> = fs::read_dir(updates_root.join("apply"))
+        .expect("read apply dir")
+        .flatten()
+        .collect();
+    assert!(
+        leftover_scripts.is_empty(),
+        "must also delete temporary .ps1 script after fallback on failure, leftover={leftover_scripts:?}"
+    );
+}
+
+#[tokio::test]
+async fn fetch_download_and_cleanup_verifies_sha256_progress_cancellation_and_stale_recovery() {
+    let signing_key = test_signing_key(42);
+    let verifying_key = signing_key.verifying_key();
+    let mut installer_payload = vec![0x5Au8; 16 * 1024];
+    installer_payload[0] = b'M';
+    installer_payload[1] = b'Z';
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind local");
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}");
+    let manifest_payload = sample_manifest(
+        "0.2.0",
+        false,
+        &format!("{base_url}/releases/download"),
+        &installer_payload,
+    );
+    let envelope_bytes = sign_payload_envelope(&signing_key, &manifest_payload);
+
+    let server_envelope = envelope_bytes.clone();
+    let server_archive = installer_payload.clone();
+    let server = tokio::spawn(async move {
+        for _ in 0..3 {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let env_body = server_envelope.clone();
+            let bin_body = server_archive.clone();
+            tokio::spawn(async move {
+                let mut req_buf = [0u8; 2048];
+                let n = socket.read(&mut req_buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&req_buf[..n]);
+                let body = if req.contains("manifest.json") {
+                    env_body
+                } else {
+                    bin_body
+                };
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = socket.write_all(header.as_bytes()).await;
+                let _ = socket.write_all(&body).await;
+            });
+        }
+    });
+
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("build test client");
+    let release = fetch_signed_manifest(
+        &client,
+        &format!("{base_url}/manifest.json"),
+        &verifying_key,
+        "0.1.1",
+        "windows-x86_64",
+        &format!("{base_url}/releases/download"),
+    )
+    .await
+    .expect("fetch manifest")
+    .expect("has update");
+
+    let temp_dir = tempfile::tempdir().expect("tempdir");
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut last_received = 0u64;
+    let (staging_dir, artifact_path) = download_and_verify_archive(
+        &client,
+        &release,
+        temp_dir.path(),
+        Arc::clone(&cancel),
+        |received, total| {
+            assert_eq!(total, installer_payload.len() as u64);
+            last_received = received;
+        },
+    )
+    .await
+    .expect("download and verify");
+    assert_eq!(last_received, installer_payload.len() as u64);
+    assert!(artifact_path.is_file());
+    assert!(
+        artifact_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.ends_with("-windows-x86_64-setup.exe"))
+    );
+    assert!(staging_dir.is_dir());
+
+    let prepared = prepare_update_payload(&artifact_path, &release, &staging_dir)
+        .expect("prepare windows installer");
+    assert!(matches!(
+        prepared,
+        PreparedUpdatePayload::WindowsInstaller { .. }
+    ));
+
+    let canceled = Arc::new(AtomicBool::new(true));
+    assert!(
+        download_and_verify_archive(&client, &release, temp_dir.path(), canceled, |_, _| {},)
+            .await
+            .is_err()
+    );
+
+    let fake_exe = temp_dir.path().join("GhostDesk.exe");
+    let fake_old = temp_dir.path().join("GhostDesk.exe.old");
+    fs::write(&fake_exe, b"new").unwrap();
+    fs::write(&fake_old, b"old").unwrap();
+    let stale_dir = temp_dir.path().join(".stale");
+    fs::create_dir_all(&stale_dir).unwrap();
+    fs::write(
+        stale_dir.join("ghostdesk-host-20261205.exe.old"),
+        b"old-host",
+    )
+    .unwrap();
+
+    let mac_bundle = temp_dir.path().join("mac").join("GhostDesk.app");
+    let mac_exe = mac_bundle.join("Contents").join("MacOS").join("GhostDesk");
+    fs::create_dir_all(mac_exe.parent().unwrap()).unwrap();
+    fs::write(&mac_exe, b"new-mac").unwrap();
+    let mac_old = temp_dir.path().join("mac").join("GhostDesk.app.old");
+    fs::create_dir_all(&mac_old).unwrap();
+    fs::write(mac_old.join("stale.txt"), b"old").unwrap();
+
+    let updates_root = temp_dir.path().join("updates");
+    fs::create_dir_all(updates_root.join("staging/old-run")).unwrap();
+    fs::create_dir_all(updates_root.join("apply")).unwrap();
+
+    cleanup_stale_update_files(&updates_root, Some(&fake_exe));
+    cleanup_stale_update_files(&updates_root, Some(&mac_exe));
+
+    assert!(fake_exe.exists());
+    assert!(!fake_old.exists());
+    assert!(!stale_dir.exists());
+    assert!(mac_bundle.exists());
+    assert!(!mac_old.exists());
+    assert!(!updates_root.join("staging").exists());
+    assert!(!updates_root.join("apply").exists());
+
+    assert!(
+        open_url_in_browser("http://example.com").is_err(),
+        "must reject non-HTTPS URLs"
+    );
+    assert!(
+        open_url_in_browser("https://example.com/a\0b").is_err(),
+        "must reject URLs containing NUL control characters"
+    );
+    assert!(
+        open_url_in_browser("https://example.com/a\nb").is_err(),
+        "must reject URLs containing newline control characters"
+    );
+
+    server.abort();
+    assert!(!cancel.load(Ordering::Acquire));
+}
+
+#[test]
+fn macos_dmg_commands_retry_with_bounded_backoff_and_preserve_diagnostics() {
+    for (script, function, command) in [
+        (
+            include_str!("../../../scripts/package-macos-dmg.sh"),
+            "create_dmg",
+            "hdiutil create",
+        ),
+        (
+            include_str!("../../../scripts/smoke-macos-dmg.sh"),
+            "attach_dmg",
+            "hdiutil attach",
+        ),
+    ] {
+        let script = script.replace("\r\n", "\n");
+        let (before, after) = script
+            .split_once(&format!("{function}() {{\n"))
+            .expect("dedicated hdiutil retry function");
+        let (body, rest) = after.split_once("\n}\n").expect("end of retry function");
+        let code = body.lines().map(str::trim).collect::<Vec<_>>().join("\n");
+        assert!(
+            !before.contains(command),
+            "hdiutil must be invoked through retry function"
+        );
+        assert!(!rest.contains(command), "must not bypass bounded retry");
+        assert!(rest.lines().any(|line| line.trim() == function));
+        assert!(body.contains("for attempt in 1 2 3 4 5; do"));
+        assert!(code.contains("if [[ $attempt -lt 5 ]]; then\nsleep $((attempt * 2))\nfi"));
+        assert!(body.contains(&format!("if output=\"$({command} ")));
+        assert!(body.contains("2>&1)\"; then\n            return 0"));
+        assert!(body.contains("status=$?"));
+        assert!(
+            body.contains("\"$output\" >&2"),
+            "must emit full diagnostics on failure"
+        );
+        assert!(body.trim_end().ends_with("return \"$status\""));
+        for line in script.lines().filter(|line| line.contains(command)) {
+            assert!(
+                !line.contains("-quiet"),
+                "must not suppress hdiutil errors: {line}"
+            );
+        }
+    }
+}
+
+#[test]
+fn macos_dmg_packaging_cleans_partial_images_and_stage_on_exit() {
+    let script = include_str!("../../../scripts/package-macos-dmg.sh").replace("\r\n", "\n");
+    let body = script
+        .split_once("create_dmg() {\n")
+        .expect("create retry function")
+        .1
+        .split_once("\n}\n")
+        .unwrap()
+        .0;
+    let retry = body.find("for attempt in 1 2 3 4 5; do").unwrap();
+    let cleanup = body
+        .find("rm -f \"$DMG_OUTPUT\"")
+        .expect("clean partial image");
+    let create = body.find("hdiutil create").unwrap();
+    assert!(retry < cleanup && cleanup < create);
+    let trap = script
+        .find("trap 'rm -rf \"$STAGE\"' EXIT")
+        .expect("clean stage on exit");
+    assert!(trap < script.find("mkdir -p \"$APP_DIR").unwrap());
+}
+
+#[test]
+fn macos_dmg_smoke_forces_detach_after_attach_failure_and_during_cleanup() {
+    let script = include_str!("../../../scripts/smoke-macos-dmg.sh").replace("\r\n", "\n");
+    let attach = script
+        .split_once("attach_dmg() {\n")
+        .expect("attach retry function")
+        .1
+        .split_once("\n}\n")
+        .unwrap()
+        .0;
+    let detach = attach
+        .find("hdiutil detach \"$MOUNT\" -force >/dev/null 2>&1 || true")
+        .expect("clean up partial mount");
+    assert!(attach.find("status=$?").unwrap() < detach);
+    assert!(detach < attach.find("sleep $((attempt * 2))").unwrap());
+    let cleanup = script
+        .split_once("cleanup() {\n")
+        .expect("exit cleanup function")
+        .1
+        .split_once("\n}\n")
+        .unwrap()
+        .0;
+    assert!(cleanup.contains(
+        "hdiutil detach \"$MOUNT\" >/dev/null 2>&1 ||\n        hdiutil detach \"$MOUNT\" -force >/dev/null 2>&1 || true"
+    ));
+    assert!(script.contains("trap cleanup EXIT"));
+}
+
+#[test]
+fn inno_setup_script_passes_char_nul_to_get_date_time_string() {
+    let iss_path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../resources/windows/ghostdesk.iss");
+    let script = fs::read_to_string(&iss_path).expect("read resources/windows/ghostdesk.iss");
+
+    assert!(
+        script.contains("GetDateTimeString('yyyymmddhhnnss', #0, #0)"),
+        "ghostdesk.iss must pass NUL char #0 as the no-separator Char argument to GetDateTimeString"
+    );
+    for (idx, line) in script.lines().enumerate() {
+        let code = line.split("//").next().unwrap_or(line);
+        if code.contains("GetDateTimeString(") {
+            assert!(
+                !code.contains(", ''"),
+                "resources/windows/ghostdesk.iss line {} passed empty string '' to GetDateTimeString Char param: {line}",
+                idx + 1
+            );
+        }
+    }
+}
+
+#[test]
+fn inno_setup_defers_host_binary_changes_until_install_after_service_stop() {
+    let script = include_str!("../../../resources/windows/ghostdesk.iss");
+    let code = script
+        .lines()
+        .map(|line| line.split("//").next().unwrap_or(line).trim())
+        .filter(|line| !line.starts_with(';'))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let setup = code
+        .split_once("[Setup]")
+        .expect("Setup section")
+        .1
+        .split_once("[Languages]")
+        .expect("end of Setup section")
+        .0;
+    assert!(
+        setup
+            .lines()
+            .any(|line| line == "CloseApplicationsFilter={#MyAppExeName}"),
+        "Restart Manager should only handle the main client; host service is stopped explicitly by install lifecycle"
+    );
+
+    let files = code
+        .split_once("[Files]")
+        .expect("Files section")
+        .1
+        .split_once("[Icons]")
+        .expect("end of Files section")
+        .0;
+    let host_entry = files
+        .lines()
+        .find(|line| line.contains("{#MyHostExeName}"))
+        .expect("host binary entry");
+    assert!(host_entry.contains("Check: ShouldInstallHostBinary"));
+    assert!(!code.contains("Check: PrepareHostBinaryForInstall"));
+    assert!(code.contains("SkipHostBinaryInstall: Boolean;"));
+
+    let predicate = code
+        .split_once("function ShouldInstallHostBinary(): Boolean;")
+        .expect("pure host predicate")
+        .1
+        .split_once("end;")
+        .expect("end of host predicate")
+        .0;
+    assert_eq!(
+        predicate.split_whitespace().collect::<Vec<_>>(),
+        ["begin", "Result", ":=", "not", "SkipHostBinaryInstall;"],
+        "Check must only read the skip flag and perform no file mutations"
+    );
+
+    let install = code
+        .split_once("procedure CurStepChanged(CurStep: TSetupStep);")
+        .expect("install lifecycle callback")
+        .1
+        .split_once("if CurStep = ssInstall then")
+        .expect("ssInstall branch")
+        .1
+        .split_once("end;")
+        .expect("end of ssInstall branch")
+        .0;
+    let stop = install
+        .find("StopHostServiceIfRunning(WasHostServiceRunning)")
+        .expect("stop host service");
+    let cleanup = install
+        .find("CleanupLegacyPerUserInstall();")
+        .expect("cleanup legacy install");
+    let prepare = install
+        .find("SkipHostBinaryInstall := not PrepareHostBinaryForInstall();")
+        .expect("prepare host binary and retain failure result");
+    assert!(stop < cleanup && cleanup < prepare);
+    assert_eq!(
+        code.matches("PrepareHostBinaryForInstall()").count(),
+        2,
+        "destructive preparation function may only be called once in ssInstall, never in prescan or other callbacks"
+    );
+}
+
+#[test]
+fn four_platform_manifest_keeps_macos_arches_distinct_and_rejects_invalid_entries() {
+    let prefix = ALLOWED_DOWNLOAD_URL_PREFIX.trim_end_matches('/');
+    let arm_bytes = b"macos-arm64-distinct-bundle";
+    let x64_bytes = b"macos-x86_64-distinct-bundle-payload";
+
+    let mut manifest: UpdateManifestV1 =
+        serde_json::from_slice(&sample_manifest("0.2.0", false, prefix, arm_bytes)).unwrap();
+    manifest.platforms.insert(
+        "macos-x86_64".to_owned(),
+        UpdatePlatformAsset {
+            url: format!("{prefix}/v0.2.0/GhostDesk-v0.2.0-macos-x86_64.app.tar.gz"),
+            sha256: sha256_hex(x64_bytes),
+            size: x64_bytes.len() as u64,
+            archive_format: "macos-app-tar-gz".to_owned(),
+        },
+    );
+    let raw = serde_json::to_vec(&manifest).unwrap();
+
+    for key in [
+        "windows-x86_64",
+        "macos-aarch64",
+        "macos-x86_64",
+        "linux-x86_64",
+    ] {
+        parse_and_validate_manifest(&raw, "0.1.38", key, prefix)
+            .unwrap_or_else(|err| panic!("platform {key} failed to parse: {err}"))
+            .unwrap_or_else(|| panic!("platform {key} should return update"));
+    }
+
+    let arm = parse_and_validate_manifest(&raw, "0.1.38", "macos-aarch64", prefix)
+        .unwrap()
+        .unwrap();
+    let x64 = parse_and_validate_manifest(&raw, "0.1.38", "macos-x86_64", prefix)
+        .unwrap()
+        .unwrap();
+    assert_ne!(arm.sha256, x64.sha256);
+    assert_ne!(arm.size_bytes, x64.size_bytes);
+    assert_ne!(arm.download_url, x64.download_url);
+    assert_eq!(x64.sha256, sha256_hex(x64_bytes));
+    assert_eq!(x64.size_bytes, x64_bytes.len() as u64);
+
+    let mut wrong_fmt = manifest.clone();
+    wrong_fmt
+        .platforms
+        .get_mut("macos-x86_64")
+        .unwrap()
+        .archive_format = "windows-setup-exe".to_owned();
+    let wrong_fmt_bytes = serde_json::to_vec(&wrong_fmt).unwrap();
+    assert!(
+        parse_and_validate_manifest(&wrong_fmt_bytes, "0.1.38", "macos-x86_64", prefix).is_err()
+    );
+
+    let mut missing = manifest;
+    missing.platforms.remove("macos-x86_64");
+    let missing_bytes = serde_json::to_vec(&missing).unwrap();
+    assert!(parse_and_validate_manifest(&missing_bytes, "0.1.38", "macos-x86_64", prefix).is_err());
+
+    let mut unknown_top: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+    unknown_top["unexpected"] = serde_json::json!(true);
+    let unknown_top_bytes = serde_json::to_vec(&unknown_top).unwrap();
+    assert!(
+        parse_and_validate_manifest(&unknown_top_bytes, "0.1.38", "macos-x86_64", prefix).is_err()
+    );
+
+    let mut unknown_asset: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+    unknown_asset["platforms"]["macos-x86_64"]["extra"] = serde_json::json!("bad");
+    let unknown_asset_bytes = serde_json::to_vec(&unknown_asset).unwrap();
+    assert!(
+        parse_and_validate_manifest(&unknown_asset_bytes, "0.1.38", "macos-x86_64", prefix)
+            .is_err()
+    );
+}
+
+#[test]
+fn macos_dmg_packaging_validates_targets_archs_and_signs_inside_out() {
+    let script = include_str!("../../../scripts/package-macos-dmg.sh").replace("\r\n", "\n");
+    let code_lines: Vec<&str> = script
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .collect();
+    let code = code_lines.join("\n");
+
+    assert!(code.contains("aarch64-apple-darwin)"));
+    assert!(code.contains("PLATFORM_KEY=\"macos-aarch64\""));
+    assert!(code.contains("EXPECTED_ARCH=\"arm64\""));
+    assert!(code.contains("x86_64-apple-darwin)"));
+    assert!(code.contains("PLATFORM_KEY=\"macos-x86_64\""));
+    assert!(code.contains("EXPECTED_ARCH=\"x86_64\""));
+    assert!(code.contains("unsupported macOS target triple:"));
+    assert!(code.contains(
+        "if [[ \"$EXPLICIT_TARGET\" -eq 0 && ! -f \"$RELEASE_DIR/ghostdesk-desktop\" && -f \"$ROOT/target/release/ghostdesk-desktop\" ]]; then"
+    ));
+
+    assert!(code.contains("lipo -archs \"$bin_path\""));
+    assert!(code.contains("verify_binary_arch \"$DESKTOP_BIN\""));
+    assert!(code.contains("verify_binary_arch \"$HOST_BIN\""));
+
+    let sign_lines: Vec<&str> = code_lines
+        .iter()
+        .copied()
+        .filter(|line| line.starts_with("codesign ") && line.contains("--sign -"))
+        .collect();
+    assert_eq!(
+        sign_lines,
+        vec![
+            "codesign --force --sign - \"$APP_DIR/Contents/MacOS/ghostdesk-host\"",
+            "codesign --force --sign - \"$APP_DIR\"",
+        ],
+        "must sign host first then bundle inside-out, and codesign commands must not pass --deep or -r"
+    );
+    for sign_cmd in &sign_lines {
+        assert!(!sign_cmd.contains("--deep"));
+        assert!(!sign_cmd.contains(" -r ") && !sign_cmd.contains(" -r="));
+    }
+
+    let verify_host = code
+        .find("codesign --verify --strict \"$APP_DIR/Contents/MacOS/ghostdesk-host\"")
+        .expect("host strict verify");
+    let verify_bundle = code
+        .find("codesign --verify --deep --strict \"$APP_DIR\"")
+        .expect("bundle deep strict verify");
+    let sign_bundle = code
+        .find("codesign --force --sign - \"$APP_DIR\"")
+        .expect("bundle sign");
+    assert!(sign_bundle < verify_host && verify_host < verify_bundle);
+}
+
+#[test]
+fn macos_dmg_smoke_reuses_verify_app_bundle_for_dmg_and_archive() {
+    let script = include_str!("../../../scripts/smoke-macos-dmg.sh").replace("\r\n", "\n");
+    let (_, after_fn) = script
+        .split_once("verify_app_bundle() {\n")
+        .expect("shared verify_app_bundle function");
+    let (fn_body, rest) = after_fn
+        .split_once("\n}\n")
+        .expect("end of verify_app_bundle");
+
+    for required in [
+        "CFBundleIdentifier",
+        "com.kongweiguang.ghostdesk",
+        "LSMinimumSystemVersion",
+        "13.0",
+        "lipo -archs",
+        "GhostDesk",
+        "ghostdesk-host",
+        "codesign --verify --strict \"$app/Contents/MacOS/ghostdesk-host\"",
+        "codesign --verify --deep --strict \"$app\"",
+        "--version",
+    ] {
+        assert!(
+            fn_body.contains(required),
+            "verify_app_bundle missing check: {required}"
+        );
+    }
+
+    assert!(rest.contains("verify_app_bundle \"$MOUNT/GhostDesk.app\""));
+    assert!(rest.contains("verify_app_bundle \"$EXTRACT/GhostDesk.app\""));
+    assert!(script.contains("arm64|x86_64)"));
+    assert!(script.contains("*macos-aarch64*)"));
+    assert!(script.contains("*macos-x86_64*)"));
+}

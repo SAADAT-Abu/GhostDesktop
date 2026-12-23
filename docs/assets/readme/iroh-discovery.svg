@@ -1,0 +1,91 @@
+<!-- @author kongweiguang -->
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="476" viewBox="0 0 1200 476" role="img" aria-labelledby="title desc">
+  <title id="title">GhostDesk P2P discovery and routing</title>
+  <desc id="desc">Automatic routing in three cases: direct on the local network, hole punching across the internet, and a self-hosted server with a private relay.</desc>
+
+  <defs>
+    <linearGradient id="bg-grad" x1="0" y1="0" x2="1200" y2="476" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0D121D"/>
+      <stop offset="100%" stop-color="#131B2B"/>
+    </linearGradient>
+    <linearGradient id="blue-accent" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#1E8BFF"/>
+      <stop offset="100%" stop-color="#38BDF8"/>
+    </linearGradient>
+    <marker id="arrow-green" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M1 1.5L8.5 5L1 8.5Z" fill="#22C55E"/>
+    </marker>
+    <marker id="arrow-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M1 1.5L8.5 5L1 8.5Z" fill="#38BDF8"/>
+    </marker>
+    <marker id="arrow-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M1 1.5L8.5 5L1 8.5Z" fill="#F59E0B"/>
+    </marker>
+  </defs>
+
+  <rect width="1200" height="476" rx="22" fill="url(#bg-grad)"/>
+  <rect x="1" y="1" width="1198" height="474" rx="21" fill="none" stroke="#FFFFFF" stroke-opacity="0.09" stroke-width="1.5"/>
+
+  <g id="header" transform="translate(48 44)">
+    <rect x="0" y="-22" width="10" height="28" rx="5" fill="url(#blue-accent)"/>
+    <text x="22" y="0" fill="#F8FAFC" font-size="28" font-weight="700" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">GhostDesk · P2P discovery and routing</text>
+    <text x="22" y="30" fill="#94A3B8" font-size="18" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">Public key addresses · TLS 1.3 end to end · direct first, relay as fallback</text>
+  </g>
+
+  <g id="row-lan" transform="translate(48 106)">
+    <rect width="1104" height="98" rx="14" fill="#162033" stroke="#22C55E" stroke-opacity="0.35" stroke-width="1.5"/>
+    <rect x="18" y="19" width="170" height="60" rx="10" fill="#0F291E" stroke="#22C55E" stroke-opacity="0.55"/>
+    <text x="103" y="45" text-anchor="middle" fill="#4ADE80" font-size="20" font-weight="700" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">Same LAN</text>
+    <text x="103" y="69" text-anchor="middle" fill="#86EFAC" font-size="18" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">LAN · no relay</text>
+
+    <line x1="200" y1="49" x2="246" y2="49" stroke="#22C55E" stroke-width="2.5" marker-end="url(#arrow-green)"/>
+
+    <rect x="256" y="17" width="368" height="64" rx="10" fill="#101827" stroke="#334155"/>
+    <text x="276" y="44" fill="#F1F5F9" font-size="20" font-weight="600" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">mDNS discovery (ghostdesk)</text>
+    <text x="276" y="70" fill="#94A3B8" font-size="18" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">EndpointId + LAN IP:Port</text>
+
+    <line x1="636" y1="49" x2="682" y2="49" stroke="#22C55E" stroke-width="2.5" marker-end="url(#arrow-green)"/>
+
+    <rect x="692" y="17" width="394" height="64" rx="10" fill="#0F291E" stroke="#22C55E" stroke-opacity="0.45"/>
+    <text x="712" y="44" fill="#4ADE80" font-size="20" font-weight="700" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">DirectLan QUIC (~1–4 ms)</text>
+    <text x="712" y="70" fill="#CBD5E1" font-size="18" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">Traffic stays on your network</text>
+  </g>
+
+  <g id="row-wan" transform="translate(48 222)">
+    <rect width="1104" height="102" rx="14" fill="#162033" stroke="#38BDF8" stroke-opacity="0.35" stroke-width="1.5"/>
+    <rect x="18" y="21" width="170" height="60" rx="10" fill="#0F243B" stroke="#38BDF8" stroke-opacity="0.55"/>
+    <text x="103" y="47" text-anchor="middle" fill="#38BDF8" font-size="20" font-weight="700" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">Internet</text>
+    <text x="103" y="71" text-anchor="middle" fill="#93C5FD" font-size="18" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">DefaultN0</text>
+
+    <line x1="200" y1="51" x2="246" y2="51" stroke="#38BDF8" stroke-width="2.5" marker-end="url(#arrow-blue)"/>
+
+    <rect x="256" y="18" width="368" height="66" rx="10" fill="#101827" stroke="#334155"/>
+    <text x="276" y="45" fill="#F1F5F9" font-size="20" font-weight="600" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">n0 DNS / STUN + Home Relay</text>
+    <text x="276" y="71" fill="#94A3B8" font-size="18" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">NAT probe · UDP hole punching</text>
+
+    <line x1="636" y1="51" x2="682" y2="51" stroke="#38BDF8" stroke-width="2.5" marker-end="url(#arrow-blue)"/>
+
+    <rect x="692" y="18" width="394" height="66" rx="10" fill="#0F243B" stroke="#38BDF8" stroke-opacity="0.45"/>
+    <text x="712" y="45" fill="#38BDF8" font-size="20" font-weight="700" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">DirectWan P2P first</text>
+    <text x="712" y="71" fill="#CBD5E1" font-size="18" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">Encrypted relay as fallback</text>
+  </g>
+
+  <g id="row-selfhost" transform="translate(48 342)">
+    <rect width="1104" height="102" rx="14" fill="#162033" stroke="#F59E0B" stroke-opacity="0.35" stroke-width="1.5"/>
+    <rect x="18" y="21" width="170" height="60" rx="10" fill="#2A1F0E" stroke="#F59E0B" stroke-opacity="0.55"/>
+    <text x="103" y="47" text-anchor="middle" fill="#FBBF24" font-size="20" font-weight="700" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">Self-hosted</text>
+    <text x="103" y="71" text-anchor="middle" fill="#FDE68A" font-size="18" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">GhostDesk Server</text>
+
+    <line x1="200" y1="51" x2="246" y2="51" stroke="#F59E0B" stroke-width="2.5" marker-end="url(#arrow-amber)"/>
+
+    <rect x="256" y="18" width="368" height="66" rx="10" fill="#101827" stroke="#334155"/>
+    <text x="276" y="45" fill="#F1F5F9" font-size="20" font-weight="600" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">Devices + relay / QAD</text>
+    <text x="276" y="71" fill="#94A3B8" font-size="18" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">UDP :7842 and pinned cert</text>
+
+    <line x1="636" y1="51" x2="682" y2="51" stroke="#F59E0B" stroke-width="2.5" marker-end="url(#arrow-amber)"/>
+
+    <rect x="692" y="18" width="394" height="66" rx="10" fill="#2A1F0E" stroke="#F59E0B" stroke-opacity="0.45"/>
+    <text x="712" y="45" fill="#FBBF24" font-size="20" font-weight="700" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">Direct or private relay</text>
+    <text x="712" y="71" fill="#CBD5E1" font-size="18" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">The server cannot see content</text>
+  </g>
+</svg>

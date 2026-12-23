@@ -1,0 +1,150 @@
+#!/usr/bin/env bash
+# @author kongweiguang
+
+set -euo pipefail
+
+if [[ $# -lt 2 || $# -gt 3 ]]; then
+    echo "Usage: $0 <version> <output-dir> [target-triple]" >&2
+    exit 2
+fi
+
+VERSION="$1"
+OUTPUT_DIR="$2"
+if [[ $# -eq 3 ]]; then
+    EXPLICIT_TARGET=1
+    TARGET="$3"
+else
+    EXPLICIT_TARGET=0
+    TARGET="aarch64-apple-darwin"
+fi
+
+case "$TARGET" in
+    aarch64-apple-darwin)
+        PLATFORM_KEY="macos-aarch64"
+        EXPECTED_ARCH="arm64"
+        ;;
+    x86_64-apple-darwin)
+        PLATFORM_KEY="macos-x86_64"
+        EXPECTED_ARCH="x86_64"
+        ;;
+    *)
+        echo "unsupported macOS target triple: $TARGET (expected aarch64-apple-darwin or x86_64-apple-darwin)" >&2
+        exit 1
+        ;;
+esac
+
+[[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || {
+    echo "version must be exact SemVer: $VERSION" >&2
+    exit 1
+}
+[[ "$(uname -s)" == "Darwin" ]] || {
+    echo "macOS packaging must run on macOS" >&2
+    exit 1
+}
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+mkdir -p "$OUTPUT_DIR"
+OUT_DIR="$(cd "$OUTPUT_DIR" && pwd)"
+
+RELEASE_DIR="$ROOT/target/$TARGET/release"
+if [[ "$EXPLICIT_TARGET" -eq 0 && ! -f "$RELEASE_DIR/ghostdesk-desktop" && -f "$ROOT/target/release/ghostdesk-desktop" ]]; then
+    RELEASE_DIR="$ROOT/target/release"
+fi
+
+DESKTOP_BIN="$RELEASE_DIR/ghostdesk-desktop"
+HOST_BIN="$RELEASE_DIR/ghostdesk-host"
+INFO_PLIST="$ROOT/resources/macos/Info.plist"
+ICON_PNG="$ROOT/resources/icons/ghostdesk-256.png"
+
+for required in "$DESKTOP_BIN" "$HOST_BIN" "$INFO_PLIST" "$ICON_PNG" "$ROOT/LICENSE" "$ROOT/README.md"; do
+    [[ -f "$required" ]] || {
+        echo "required packaging input is missing: $required" >&2
+        exit 1
+    }
+done
+
+verify_binary_arch() {
+    local bin_path="$1"
+    local actual_arch
+    actual_arch="$(lipo -archs "$bin_path" | xargs)"
+    if [[ "$actual_arch" != "$EXPECTED_ARCH" ]]; then
+        echo "binary architecture mismatch for $bin_path: expected '$EXPECTED_ARCH', got '$actual_arch'" >&2
+        exit 1
+    fi
+}
+verify_binary_arch "$DESKTOP_BIN"
+verify_binary_arch "$HOST_BIN"
+
+STAGE="$OUT_DIR/${PLATFORM_KEY}-stage"
+APP_ROOT="$STAGE/bundle"
+APP_DIR="$APP_ROOT/GhostDesk.app"
+ICONSET_DIR="$STAGE/ghostdesk.iconset"
+VOLUME_DIR="$STAGE/volume"
+APPLE_VERSION="${VERSION%%-*}"
+DMG_OUTPUT="$OUT_DIR/GhostDesk-v${VERSION}-${PLATFORM_KEY}.dmg"
+ARCHIVE_OUTPUT="$OUT_DIR/GhostDesk-v${VERSION}-${PLATFORM_KEY}.app.tar.gz"
+
+trap 'rm -rf "$STAGE"' EXIT
+rm -rf "$STAGE"
+mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources" "$ICONSET_DIR" "$VOLUME_DIR"
+
+create_dmg() {
+    local attempt output status=1
+    for attempt in 1 2 3 4 5; do
+        rm -f "$DMG_OUTPUT"
+        if output="$(hdiutil create -fs HFS+ -volname "GhostDesk" -srcfolder "$VOLUME_DIR" -format UDZO "$DMG_OUTPUT" 2>&1)"; then
+            return 0
+        else
+            status=$?
+        fi
+        printf 'hdiutil create failed (%s/5, exit %s):\n%s\n' "$attempt" "$status" "$output" >&2
+        if [[ $attempt -lt 5 ]]; then
+            sleep $((attempt * 2))
+        fi
+    done
+    rm -f "$DMG_OUTPUT"
+    return "$status"
+}
+
+for size in 16 32 128 256; do
+    sips -z "$size" "$size" "$ICON_PNG" --out "$ICONSET_DIR/icon_${size}x${size}.png" >/dev/null
+    double=$((size * 2))
+    sips -z "$double" "$double" "$ICON_PNG" --out "$ICONSET_DIR/icon_${size}x${size}@2x.png" >/dev/null
+done
+sips -z 512 512 "$ICON_PNG" --out "$ICONSET_DIR/icon_512x512.png" >/dev/null
+sips -z 1024 1024 "$ICON_PNG" --out "$ICONSET_DIR/icon_512x512@2x.png" >/dev/null
+iconutil -c icns "$ICONSET_DIR" -o "$APP_DIR/Contents/Resources/ghostdesk.icns"
+
+cp "$DESKTOP_BIN" "$APP_DIR/Contents/MacOS/GhostDesk"
+cp "$HOST_BIN" "$APP_DIR/Contents/MacOS/ghostdesk-host"
+chmod 0755 "$APP_DIR/Contents/MacOS/GhostDesk" "$APP_DIR/Contents/MacOS/ghostdesk-host"
+
+cp "$INFO_PLIST" "$APP_DIR/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $APPLE_VERSION" "$APP_DIR/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Set :CFBundleVersion $APPLE_VERSION" "$APP_DIR/Contents/Info.plist"
+cp "$ROOT/LICENSE" "$APP_DIR/Contents/Resources/LICENSE"
+cp "$ROOT/README.md" "$APP_DIR/Contents/Resources/README.md"
+
+codesign --force --sign - "$APP_DIR/Contents/MacOS/ghostdesk-host"
+codesign --force --sign - "$APP_DIR"
+codesign --verify --strict "$APP_DIR/Contents/MacOS/ghostdesk-host"
+codesign --verify --deep --strict "$APP_DIR"
+
+if find "$APP_DIR" -type l -print -quit | grep -q .; then
+    echo "unexpected symlink inside GhostDesk.app bundle" >&2
+    exit 1
+fi
+
+rm -f "$ARCHIVE_OUTPUT"
+COPYFILE_DISABLE=1 tar -czf "$ARCHIVE_OUTPUT" -C "$APP_ROOT" GhostDesk.app
+
+cp -R "$APP_DIR" "$VOLUME_DIR/GhostDesk.app"
+ln -s /Applications "$VOLUME_DIR/Applications"
+create_dmg
+
+[[ -f "$DMG_OUTPUT" && -f "$ARCHIVE_OUTPUT" ]] || {
+    echo "macOS release artifacts were not created" >&2
+    exit 1
+}
+
+echo "macOS DMG and updater archive created: $DMG_OUTPUT, $ARCHIVE_OUTPUT"

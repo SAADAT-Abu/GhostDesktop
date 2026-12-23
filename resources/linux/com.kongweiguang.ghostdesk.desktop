@@ -1,0 +1,12 @@
+# @author kongweiguang
+[Desktop Entry]
+Type=Application
+Name=GhostDesk
+GenericName=Remote Desktop
+Comment=Native P2P Remote Desktop built with Rust and GPUI
+Exec=ghostdesk
+Icon=com.kongweiguang.ghostdesk
+Terminal=false
+Categories=Network;RemoteAccess;Utility;
+StartupNotify=true
+StartupWMClass=com.kongweiguang.ghostdesk

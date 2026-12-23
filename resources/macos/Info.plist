@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- @author kongweiguang -->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
+  "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleDevelopmentRegion</key>
+  <string>en</string>
+  <key>CFBundleDisplayName</key>
+  <string>GhostDesk</string>
+  <key>CFBundleExecutable</key>
+  <string>GhostDesk</string>
+  <key>CFBundleIconFile</key>
+  <string>ghostdesk</string>
+  <key>CFBundleIdentifier</key>
+  <string>com.kongweiguang.ghostdesk</string>
+  <key>CFBundleInfoDictionaryVersion</key>
+  <string>6.0</string>
+  <key>CFBundleName</key>
+  <string>GhostDesk</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>CFBundleShortVersionString</key>
+  <string>0.1.0</string>
+  <key>CFBundleVersion</key>
+  <string>0.1.0</string>
+  <key>LSMinimumSystemVersion</key>
+  <string>13.0</string>
+  <key>NSHighResolutionCapable</key>
+  <true/>
+  <key>NSHumanReadableCopyright</key>
+  <string>Copyright © 2026 kongweiguang (GPL-3.0-or-later)</string>
+  <key>NSScreenCaptureUsageDescription</key>
+  <string>GhostDesk needs screen recording access to share your screen in remote sessions you approve.</string>
+  <key>NSAudioCaptureUsageDescription</key>
+  <string>GhostDesk needs system audio access to play this computer's sound on the remote side.</string>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>GhostDesk needs microphone access when you turn on voice.</string>
+  <key>NSAppleEventsUsageDescription</key>
+  <string>GhostDesk needs automation access to lock, sign out or restart this computer when you ask it to remotely.</string>
+  <key>NSLocalNetworkUsageDescription</key>
+  <string>GhostDesk needs local network access to find nearby devices and connect to them directly.</string>
+  <key>NSBonjourServices</key>
+  <array>
+    <string>_ghostdesk._udp</string>
+    <string>_ghostdesk._tcp</string>
+    <string>_iroh._udp</string>
+  </array>
+</dict>
+</plist>

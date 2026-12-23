@@ -1,0 +1,458 @@
+//! @author kongweiguang
+
+use std::sync::{Arc, Mutex};
+
+#[cfg(windows)]
+use crate::platform::win_idd_driver::{AMYUNI_USBMMIDD_GUID_U128, PARSEC_VDD_ADAPTER_GUID_U128};
+use crate::platform::{
+    mtt_vdd_pool::{MttVddCountOutcome, MttVddIdleOutcome, MttVddPool, MttVddPoolConfig},
+    win_idd_driver::{
+        AMYUNI_IOCTL_PLUG, IddDriverTransport, PARSEC_VDD_IOCTL_ADD, PARSEC_VDD_IOCTL_REMOVE,
+        PARSEC_VDD_IOCTL_UPDATE, VirtualDisplayDiagKind, VirtualDisplayDiagnostic,
+        VirtualDisplayMountMode,
+    },
+    win_idd_mtt::{HardwareEncodeGpuBinding, MttVddOpError, probe_primary_hardware_encode_gpu},
+};
+
+pub const fn encode_amyuni_plug_packet(slot: u8, plug_in: bool) -> [u8; 1] {
+    let masked = slot & 0x0F;
+    if plug_in { [0x10 | masked] } else { [masked] }
+}
+
+pub fn encode_parsec_remove_buffer(driver_index: u16) -> [u8; 32] {
+    let mut buf = [0u8; 32];
+    let be = driver_index.to_be_bytes();
+    buf[0] = be[0];
+    buf[1] = be[1];
+    buf
+}
+
+pub struct WindowsIddDriverTransport {
+    mtt_pool: Arc<MttVddPool>,
+    pending_rebindings: Mutex<Vec<(String, String)>>,
+}
+
+impl Default for WindowsIddDriverTransport {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WindowsIddDriverTransport {
+    pub fn new() -> Self {
+        Self {
+            mtt_pool: Arc::new(MttVddPool::new(
+                MttVddPoolConfig::default(),
+                Arc::new(crate::platform::win_mtt_pnp::WindowsMttVddPnpPort),
+                Arc::new(crate::platform::mtt_vdd_pool::SystemMttVddDisplayEnumerator),
+                Arc::new(crate::platform::mtt_vdd_pool::SystemMttVddCcdPort),
+            )),
+            pending_rebindings: Mutex::new(Vec::new()),
+        }
+    }
+
+    pub fn with_mtt_pool(mtt_pool: Arc<MttVddPool>) -> Self {
+        Self {
+            mtt_pool,
+            pending_rebindings: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn record_rebindings(
+        &self,
+        mut rebindings: Vec<(String, String)>,
+    ) -> Result<(), MttVddOpError> {
+        let mut guard = self.pending_rebindings.lock().map_err(|_| {
+            MttVddOpError::IoFailure(
+                "The MttVDD pending device name backfill queue lock is poisoned".to_owned(),
+            )
+        })?;
+        for pair in rebindings.drain(..) {
+            if !guard.iter().any(|existing| {
+                existing.0.eq_ignore_ascii_case(&pair.0) && existing.1.eq_ignore_ascii_case(&pair.1)
+            }) {
+                guard.push(pair);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl IddDriverTransport for WindowsIddDriverTransport {
+    fn mtt_attach_display(
+        &self,
+        _slot: u8,
+        count: u8,
+        gpu: Option<&HardwareEncodeGpuBinding>,
+        requested_mode: Option<(u32, u32, u16)>,
+        mode: VirtualDisplayMountMode,
+        tracked_outputs: &[String],
+    ) -> Result<MttVddCountOutcome, MttVddOpError> {
+        let result =
+            self.mtt_pool
+                .attach_display(count, gpu, requested_mode, mode, tracked_outputs);
+        if let Ok(ref outcome) = result {
+            self.record_rebindings(outcome.rebound.clone())?;
+        }
+        result
+    }
+
+    fn mtt_release_display(
+        &self,
+        remaining_count: u8,
+        gpu: Option<&HardwareEncodeGpuBinding>,
+        tracked_outputs: &[String],
+        target_device: Option<&str>,
+    ) -> Result<MttVddCountOutcome, MttVddOpError> {
+        let result =
+            self.mtt_pool
+                .detach_display(remaining_count, gpu, tracked_outputs, target_device);
+        if let Ok(ref outcome) = result {
+            self.record_rebindings(outcome.rebound.clone())?;
+        }
+        result
+    }
+
+    fn take_mtt_rebindings(&self) -> Result<Vec<(String, String)>, MttVddOpError> {
+        self.pending_rebindings
+            .lock()
+            .map(|mut guard| std::mem::take(&mut *guard))
+            .map_err(|_| {
+                MttVddOpError::IoFailure(
+                    "The MttVDD pending device name backfill queue lock is poisoned".to_owned(),
+                )
+            })
+    }
+
+    fn mtt_reclaim_idle(&self) -> Result<MttVddIdleOutcome, MttVddOpError> {
+        self.mtt_pool.reclaim_idle()
+    }
+
+    fn mtt_other_process_active(&self) -> Result<bool, MttVddOpError> {
+        self.mtt_pool.other_process_active()
+    }
+
+    fn mtt_recover_pending(&self) -> Result<bool, MttVddOpError> {
+        self.mtt_pool.recover_pending()
+    }
+
+    fn probe_encode_gpu(&self) -> Option<HardwareEncodeGpuBinding> {
+        probe_primary_hardware_encode_gpu()
+    }
+
+    fn parsec_add_display(&self) -> Result<u16, VirtualDisplayDiagnostic> {
+        let in_buf = [0u8; 32];
+        let out = sys_ioctl::parsec_ioctl(PARSEC_VDD_IOCTL_ADD, &in_buf)?;
+        u16::try_from(out).map_err(|_| VirtualDisplayDiagnostic {
+            kind: VirtualDisplayDiagKind::DriverNotInstalled,
+            message: format!("Parsec VDD returned an abnormal slot index {out}"),
+            user_action_hint: "Check the Parsec Virtual Display Adapter driver state".to_owned(),
+        })
+    }
+
+    fn parsec_remove_display(&self, driver_index: u16) -> Result<(), VirtualDisplayDiagnostic> {
+        let in_buf = encode_parsec_remove_buffer(driver_index);
+        let _ = sys_ioctl::parsec_ioctl(PARSEC_VDD_IOCTL_REMOVE, &in_buf)?;
+        Ok(())
+    }
+
+    fn parsec_ping_keepalive(&self) -> Result<(), VirtualDisplayDiagnostic> {
+        let in_buf = [0u8; 32];
+        let _ = sys_ioctl::parsec_ioctl(PARSEC_VDD_IOCTL_UPDATE, &in_buf)?;
+        Ok(())
+    }
+
+    fn amyuni_set_slot(&self, slot: u8, plug_in: bool) -> Result<(), VirtualDisplayDiagnostic> {
+        let packet = encode_amyuni_plug_packet(slot, plug_in);
+        sys_ioctl::amyuni_ioctl(AMYUNI_IOCTL_PLUG, &packet)
+    }
+}
+
+#[cfg(windows)]
+mod sys_ioctl {
+    use std::{ffi::c_void, ptr};
+
+    use windows::{
+        Win32::Foundation::{
+            CloseHandle, ERROR_ACCESS_DENIED, ERROR_IO_PENDING, GetLastError, HANDLE,
+            INVALID_HANDLE_VALUE,
+        },
+        core::GUID,
+    };
+
+    use super::{
+        AMYUNI_USBMMIDD_GUID_U128, PARSEC_VDD_ADAPTER_GUID_U128, VirtualDisplayDiagKind,
+        VirtualDisplayDiagnostic,
+    };
+
+    const GENERIC_RW: u32 = 0x8000_0000 | 0x4000_0000;
+    const SHARE_RW: u32 = 0x0000_0001 | 0x0000_0002;
+    const OPEN_EXISTING: u32 = 3;
+    const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
+
+    #[repr(C)]
+    struct RawOverlapped {
+        internal: usize,
+        internal_high: usize,
+        offset: u32,
+        offset_high: u32,
+        h_event: isize,
+    }
+
+    #[link(name = "cfgmgr32")]
+    unsafe extern "system" {
+        fn CM_Get_Device_Interface_List_SizeW(
+            len: *mut u32,
+            interface_class_guid: *const GUID,
+            device_id: *const u16,
+            flags: u32,
+        ) -> u32;
+        fn CM_Get_Device_Interface_ListW(
+            interface_class_guid: *const GUID,
+            device_id: *const u16,
+            buffer: *mut u16,
+            buffer_len: u32,
+            flags: u32,
+        ) -> u32;
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateFileW(
+            file_name: *const u16,
+            desired_access: u32,
+            share_mode: u32,
+            security_attrs: *const c_void,
+            creation_disposition: u32,
+            flags_and_attrs: u32,
+            template_file: isize,
+        ) -> isize;
+        fn CreateEventW(
+            event_attrs: *const c_void,
+            manual_reset: i32,
+            initial_state: i32,
+            name: *const u16,
+        ) -> isize;
+        fn DeviceIoControl(
+            device: isize,
+            io_control_code: u32,
+            in_buffer: *const c_void,
+            in_buffer_size: u32,
+            out_buffer: *mut c_void,
+            out_buffer_size: u32,
+            bytes_returned: *mut u32,
+            overlapped: *mut RawOverlapped,
+        ) -> i32;
+        fn GetOverlappedResult(
+            file: isize,
+            overlapped: *const RawOverlapped,
+            bytes_transferred: *mut u32,
+            wait: i32,
+        ) -> i32;
+    }
+
+    fn first_device_interface_path(guid_u128: u128) -> Option<Vec<u16>> {
+        let guid = GUID::from_u128(guid_u128);
+        let mut char_len = 0u32;
+        if unsafe { CM_Get_Device_Interface_List_SizeW(&mut char_len, &guid, ptr::null(), 0) } != 0
+            || char_len <= 1
+        {
+            return None;
+        }
+        let mut buf = vec![0u16; char_len as usize];
+        if unsafe {
+            CM_Get_Device_Interface_ListW(&guid, ptr::null(), buf.as_mut_ptr(), char_len, 0)
+        } != 0
+            || buf[0] == 0
+        {
+            return None;
+        }
+        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        let mut first = buf[..end].to_vec();
+        first.push(0);
+        Some(first)
+    }
+
+    struct OwnedRawHandle(isize);
+    impl Drop for OwnedRawHandle {
+        fn drop(&mut self) {
+            if self.0 != 0 && self.0 != INVALID_HANDLE_VALUE.0 as isize {
+                // SAFETY: RAII releases the valid kernel handle, including on early returns.
+                let _ = unsafe { CloseHandle(HANDLE(self.0 as *mut c_void)) };
+            }
+        }
+    }
+
+    pub(super) fn parsec_ioctl(
+        code: u32,
+        in_buf: &[u8; 32],
+    ) -> Result<u32, VirtualDisplayDiagnostic> {
+        let path = first_device_interface_path(PARSEC_VDD_ADAPTER_GUID_U128).ok_or_else(|| {
+            VirtualDisplayDiagnostic {
+                kind: VirtualDisplayDiagKind::DriverNotInstalled,
+                message: "No online Parsec VDD device interface was detected".to_owned(),
+                user_action_hint: "Install a supported virtual display driver".to_owned(),
+            }
+        })?;
+        let handle = unsafe {
+            CreateFileW(
+                path.as_ptr(),
+                GENERIC_RW,
+                SHARE_RW,
+                ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_OVERLAPPED,
+                0,
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE.0 as isize {
+            let err = unsafe { GetLastError() };
+            let kind = if err == ERROR_ACCESS_DENIED {
+                VirtualDisplayDiagKind::ElevationRequired
+            } else {
+                VirtualDisplayDiagKind::DriverNotInstalled
+            };
+            return Err(VirtualDisplayDiagnostic {
+                kind,
+                message: format!(
+                    "Failed to open the Parsec VDD interface (error code {})",
+                    err.0
+                ),
+                user_action_hint: "Run as administrator or as the system service".to_owned(),
+            });
+        }
+        let _dev_guard = OwnedRawHandle(handle);
+
+        // SAFETY: `GetOverlappedResult(..., bWait=TRUE)` requires a dedicated manual-reset event.
+        let event = unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) };
+        if event == 0 {
+            let err = unsafe { GetLastError() };
+            return Err(VirtualDisplayDiagnostic {
+                kind: VirtualDisplayDiagKind::DriverHandshakeTimeout,
+                message: format!(
+                    "Failed to create the Parsec VDD Overlapped event handle (error code {})",
+                    err.0
+                ),
+                user_action_hint: "Check the system kernel handle quota and try again".to_owned(),
+            });
+        }
+        let _evt_guard = OwnedRawHandle(event);
+
+        let mut overlapped = RawOverlapped {
+            internal: 0,
+            internal_high: 0,
+            offset: 0,
+            offset_high: 0,
+            h_event: event,
+        };
+        let mut out_val = 0u32;
+        let mut transferred = 0u32;
+        let ok = unsafe {
+            let mut r = DeviceIoControl(
+                handle,
+                code,
+                in_buf.as_ptr().cast::<c_void>(),
+                in_buf.len() as u32,
+                (&mut out_val as *mut u32).cast::<c_void>(),
+                4,
+                &mut transferred,
+                &mut overlapped,
+            );
+            if r == 0 && GetLastError() == ERROR_IO_PENDING {
+                r = GetOverlappedResult(handle, &overlapped, &mut transferred, 1);
+            }
+            r
+        };
+        if ok == 0 {
+            return Err(VirtualDisplayDiagnostic {
+                kind: VirtualDisplayDiagKind::DriverHandshakeTimeout,
+                message: format!("Parsec VDD IOCTL 0x{code:08x} failed"),
+                user_action_hint: "Check the Parsec VDD driver state".to_owned(),
+            });
+        }
+        Ok(out_val)
+    }
+
+    pub(super) fn amyuni_ioctl(code: u32, packet: &[u8]) -> Result<(), VirtualDisplayDiagnostic> {
+        let path = first_device_interface_path(AMYUNI_USBMMIDD_GUID_U128).ok_or_else(|| {
+            VirtualDisplayDiagnostic {
+                kind: VirtualDisplayDiagKind::DriverNotInstalled,
+                message: "No online Amyuni usbmmidd_v2 interface was detected".to_owned(),
+                user_action_hint: "Install the WHQL-signed MttVDD virtual display driver"
+                    .to_owned(),
+            }
+        })?;
+        let handle = unsafe {
+            CreateFileW(
+                path.as_ptr(),
+                GENERIC_RW,
+                SHARE_RW,
+                ptr::null(),
+                OPEN_EXISTING,
+                0,
+                0,
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE.0 as isize {
+            let err = unsafe { GetLastError() };
+            let kind = if err == ERROR_ACCESS_DENIED {
+                VirtualDisplayDiagKind::ElevationRequired
+            } else {
+                VirtualDisplayDiagKind::DriverNotInstalled
+            };
+            return Err(VirtualDisplayDiagnostic {
+                kind,
+                message: format!("Failed to open Amyuni usbmmidd_v2 (error code {})", err.0),
+                user_action_hint: "Run as administrator or as the system service".to_owned(),
+            });
+        }
+        let _dev_guard = OwnedRawHandle(handle);
+        let mut returned = 0u32;
+        let ok = unsafe {
+            DeviceIoControl(
+                handle,
+                code,
+                packet.as_ptr().cast::<c_void>(),
+                packet.len() as u32,
+                ptr::null_mut(),
+                0,
+                &mut returned,
+                ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(VirtualDisplayDiagnostic {
+                kind: VirtualDisplayDiagKind::DriverHandshakeTimeout,
+                message: format!("Amyuni IOCTL 0x{code:08x} failed"),
+                user_action_hint:
+                    "On Windows 11 24H2+, switching to the WHQL MttVDD driver is recommended"
+                        .to_owned(),
+            });
+        }
+        Ok(())
+    }
+}
+
+#[cfg(not(windows))]
+mod sys_ioctl {
+    use super::{VirtualDisplayDiagKind, VirtualDisplayDiagnostic};
+
+    pub(super) fn parsec_ioctl(
+        _code: u32,
+        _in_buf: &[u8; 32],
+    ) -> Result<u32, VirtualDisplayDiagnostic> {
+        Err(VirtualDisplayDiagnostic {
+            kind: VirtualDisplayDiagKind::DriverNotInstalled,
+            message: "Parsec IOCTL is not supported on non-Windows platforms".to_owned(),
+            user_action_hint: String::new(),
+        })
+    }
+
+    pub(super) fn amyuni_ioctl(_code: u32, _packet: &[u8]) -> Result<(), VirtualDisplayDiagnostic> {
+        Err(VirtualDisplayDiagnostic {
+            kind: VirtualDisplayDiagKind::DriverNotInstalled,
+            message: "Amyuni IOCTL is not supported on non-Windows platforms".to_owned(),
+            user_action_hint: String::new(),
+        })
+    }
+}

@@ -1,0 +1,24 @@
+# @author kongweiguang
+
+/target/
+**/target/
+/dist/
+*.local
+
+/logs/
+*.log
+*.sw?
+*.tmp
+.DS_Store
+
+.vscode/*
+!.vscode/extensions.json
+.idea/
+.codegraph/
+.env
+.env.*
+!.env.example
+
+# Files left behind by script and driver-lock tests
+__pycache__/
+mttvdd.lock*

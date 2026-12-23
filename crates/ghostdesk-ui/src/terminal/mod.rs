@@ -1,0 +1,409 @@
+//! @author kongweiguang
+
+use std::{sync::Arc, time::Duration};
+
+use ghostdesk_application::{
+    DEFAULT_SCROLLBACK_LINES, MAX_PERSISTENT_TERMINAL_SESSIONS, TerminalOutputChunk,
+    TerminalScreenGrid, TerminalSessionInfo,
+};
+use gpui_kit::{
+    Bounds, Context, Entity, FocusHandle, IntoElement, KeyDownEvent, Pixels, Render, Subscription,
+    Window,
+    component::input::{InputEvent, InputState},
+    deferred, div,
+    prelude::*,
+    px,
+};
+
+use crate::{
+    session::{capabilities::BannerTone, input_bridge::REMOTE_TERMINAL_KEY_CONTEXT},
+    theme::{ThemeTokens, is_motion_allowed},
+};
+
+mod actions;
+mod bridge;
+mod canvas;
+mod topbar;
+
+pub use bridge::{
+    InMemoryTerminalBridge, TerminalSessionBridge, compute_terminal_grid_dimensions,
+    encode_terminal_keystroke,
+};
+use canvas::render_terminal_canvas;
+use topbar::render_topbar;
+
+pub type RemoteTerminalView = TerminalView;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TerminalSelection {
+    pub start: (u16, u16),
+    pub end: (u16, u16),
+}
+
+impl TerminalSelection {
+    pub fn normalized(self) -> ((u16, u16), (u16, u16)) {
+        if self.start <= self.end {
+            (self.start, self.end)
+        } else {
+            (self.end, self.start)
+        }
+    }
+
+    pub fn contains(self, row: u16, col: u16) -> bool {
+        let ((r0, c0), (r1, c1)) = self.normalized();
+        if row < r0 || row > r1 {
+            return false;
+        }
+        if r0 == r1 {
+            return col >= c0 && col <= c1;
+        }
+        if row == r0 {
+            col >= c0
+        } else if row == r1 {
+            col <= c1
+        } else {
+            true
+        }
+    }
+
+    pub fn is_non_empty(self) -> bool {
+        self.start != self.end
+    }
+}
+
+pub(crate) struct TerminalTabState {
+    pub(crate) info: TerminalSessionInfo,
+    pub(crate) grid: TerminalScreenGrid,
+}
+
+pub struct TerminalView {
+    pub(crate) device_name: String,
+    pub(crate) bridge: Arc<dyn TerminalSessionBridge>,
+    pub(crate) tabs: Vec<TerminalTabState>,
+    pub(crate) active_tab: usize,
+    pub(crate) remote_sessions_cache: Vec<TerminalSessionInfo>,
+    pub(crate) viewport_dims: (u16, u16),
+    pub(crate) canvas_bounds: Option<Bounds<Pixels>>,
+    pub(crate) selection: Option<TerminalSelection>,
+    pub(crate) dragging_selection: bool,
+    pub(crate) cursor_blink_visible: bool,
+    pub(crate) shell_menu_open: bool,
+    pub(crate) renaming_session_id: Option<String>,
+    pub(crate) rename_input: Entity<InputState>,
+    pub(crate) banner_note: Option<(u64, BannerTone, String)>,
+    pub(crate) banner_gen: u64,
+    pub(crate) focus_handle: FocusHandle,
+    _activation_sub: Subscription,
+    _appearance_sub: Subscription,
+    _rename_sub: Subscription,
+}
+
+impl TerminalView {
+    pub fn new(
+        device_name: impl Into<String>,
+        bridge: Arc<dyn TerminalSessionBridge>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let focus_handle = cx.focus_handle().tab_stop(true);
+        window.focus(&focus_handle, cx);
+        let rename_input = cx.new(|cx| InputState::new(window, cx).placeholder("Session name"));
+        let rename_sub = cx.subscribe_in(
+            &rename_input,
+            window,
+            |view, input, event: &InputEvent, window, cx| {
+                let should_commit = match event {
+                    InputEvent::PressEnter { .. } => !crate::is_ime_composing(input, window, cx),
+                    InputEvent::Blur => true,
+                    _ => false,
+                };
+                if should_commit {
+                    view.commit_or_cancel_rename(window, cx);
+                }
+            },
+        );
+        let appearance_sub = cx.observe_window_appearance(window, |_, _, cx| cx.notify());
+        let activation_sub = cx.observe_window_activation(window, Self::restore_terminal_focus);
+
+        let initial_dims = (28u16, 100u16);
+        let mut view = Self {
+            device_name: device_name.into(),
+            bridge,
+            tabs: Vec::new(),
+            active_tab: 0,
+            remote_sessions_cache: Vec::new(),
+            viewport_dims: initial_dims,
+            canvas_bounds: None,
+            selection: None,
+            dragging_selection: false,
+            cursor_blink_visible: true,
+            shell_menu_open: false,
+            renaming_session_id: None,
+            rename_input,
+            banner_note: None,
+            banner_gen: 0,
+            focus_handle,
+            _activation_sub: activation_sub,
+            _appearance_sub: appearance_sub,
+            _rename_sub: rename_sub,
+        };
+        view.bootstrap_initial_sessions(cx);
+        view.start_background_loops(cx);
+        view
+    }
+
+    fn terminal_passthrough(&self) -> bool {
+        !should_consume_terminal_escape(self.renaming_session_id.is_some(), self.shell_menu_open)
+    }
+
+    fn restore_terminal_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.terminal_passthrough() && window.is_window_active() && window.focused(cx).is_none()
+        {
+            window.focus(&self.focus_handle, cx);
+        }
+    }
+
+    pub fn sync_sessions(&mut self, sessions: Vec<TerminalSessionInfo>, cx: &mut Context<Self>) {
+        self.remote_sessions_cache = sessions;
+        cx.notify();
+    }
+
+    pub fn push_stdout(
+        &mut self,
+        session_id: &str,
+        is_replay: bool,
+        data: &[u8],
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(tab) = self
+            .tabs
+            .iter_mut()
+            .find(|t| t.info.session_id == session_id)
+        {
+            if is_replay {
+                tab.grid.reset();
+            }
+            tab.grid.feed_bytes(data);
+            cx.notify();
+        }
+    }
+
+    pub fn mark_session_exited(
+        &mut self,
+        session_id: &str,
+        exit_code: i32,
+        reason: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(tab) = self
+            .tabs
+            .iter_mut()
+            .find(|t| t.info.session_id == session_id)
+        {
+            tab.info.alive = false;
+            let suffix = reason.map(|r| format!(" ({r})")).unwrap_or_default();
+            let msg = format!(
+                "\r\n\x1b[33m[Process exited with status code {exit_code}{suffix}]\x1b[0m\r\n"
+            );
+            tab.grid.feed_bytes(msg.as_bytes());
+            cx.notify();
+        }
+    }
+
+    fn bootstrap_initial_sessions(&mut self, cx: &mut Context<Self>) {
+        if let Ok(existing) = self.bridge.list_sessions() {
+            self.remote_sessions_cache = existing.clone();
+            for info in existing
+                .into_iter()
+                .filter(|s| s.alive)
+                .take(MAX_PERSISTENT_TERMINAL_SESSIONS)
+            {
+                let (rows, cols) = self.viewport_dims;
+                if let Ok((attached, replay)) =
+                    self.bridge.attach_session(&info.session_id, rows, cols)
+                {
+                    let mut grid = TerminalScreenGrid::new(rows, cols, DEFAULT_SCROLLBACK_LINES);
+                    if !replay.is_empty() {
+                        grid.feed_bytes(&replay);
+                    }
+                    self.tabs.push(TerminalTabState {
+                        info: attached,
+                        grid,
+                    });
+                }
+            }
+        }
+        if self.tabs.is_empty() {
+            self.open_new_session(None, None, cx);
+        }
+        self.drain_polled_events(cx);
+    }
+
+    fn start_background_loops(&self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(32))
+                    .await;
+                let alive = this
+                    .update(cx, |view, cx| view.drain_polled_events(cx))
+                    .is_ok();
+                if !alive {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(530))
+                    .await;
+                let alive = this
+                    .update(cx, |view, cx| {
+                        let next_vis = if is_motion_allowed(cx) {
+                            !view.cursor_blink_visible
+                        } else {
+                            true
+                        };
+                        if view.cursor_blink_visible != next_vis {
+                            view.cursor_blink_visible = next_vis;
+                            cx.notify();
+                        }
+                    })
+                    .is_ok();
+                if !alive {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn drain_polled_events(&mut self, cx: &mut Context<Self>) {
+        let events = self.bridge.poll_events();
+        if events.is_empty() {
+            return;
+        }
+        for ev in events {
+            match ev {
+                TerminalOutputChunk::Stdout {
+                    session_id,
+                    is_replay,
+                    data,
+                } => self.push_stdout(&session_id, is_replay, &data, cx),
+                TerminalOutputChunk::Exited {
+                    session_id,
+                    exit_code,
+                    reason,
+                } => self.mark_session_exited(&session_id, exit_code, reason, cx),
+            }
+        }
+    }
+}
+
+pub const fn should_consume_terminal_escape(renaming: bool, shell_menu_open: bool) -> bool {
+    renaming || shell_menu_open
+}
+
+impl Render for TerminalView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = ThemeTokens::current(window, cx);
+        self.restore_terminal_focus(window, cx);
+        div()
+            .id("ghostdesk-terminal-window")
+            .track_focus(&self.focus_handle)
+            .when(self.terminal_passthrough(), |el| {
+                el.key_context(REMOTE_TERMINAL_KEY_CONTEXT)
+            })
+            .relative()
+            .size_full()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .bg(theme.term_bg)
+            .text_color(theme.term_fg)
+            .on_key_down(cx.listener(|view, ev: &KeyDownEvent, window, cx| {
+                let key = ev.keystroke.key.to_ascii_lowercase();
+                let is_esc = matches!(key.as_str(), "escape" | "esc");
+                if !view.terminal_passthrough() {
+                    if is_esc {
+                        if view.renaming_session_id.take().is_some() {
+                            window.focus(&view.focus_handle, cx);
+                        } else if view.shell_menu_open {
+                            view.shell_menu_open = false;
+                            window.focus(&view.focus_handle, cx);
+                        }
+                        cx.notify();
+                        cx.stop_propagation();
+                        window.prevent_default();
+                    } else if view.renaming_session_id.is_some() {
+                        return;
+                    } else {
+                        cx.stop_propagation();
+                        window.prevent_default();
+                        return;
+                    }
+                    return;
+                }
+                let m = ev.keystroke.modifiers;
+                let clipboard_shortcut = (m.control || m.platform) && !m.alt;
+                if clipboard_shortcut && key == "c" && (view.copy_active_selection(cx) || m.shift) {
+                    cx.stop_propagation();
+                    window.prevent_default();
+                    return;
+                }
+                if clipboard_shortcut && key == "v" {
+                    view.paste_from_clipboard(cx);
+                    cx.stop_propagation();
+                    window.prevent_default();
+                    return;
+                }
+                if let Some(bytes) = encode_terminal_keystroke(&ev.keystroke) {
+                    view.send_bytes_to_active(bytes, cx);
+                    cx.stop_propagation();
+                    window.prevent_default();
+                }
+            }))
+            .child(render_topbar(self, theme, window, cx))
+            .child(render_terminal_canvas(self, theme, cx))
+            .when_some(self.banner_note.clone(), |win, (_, tone, text)| {
+                let (icon, bg, fg, border) = match tone {
+                    BannerTone::Success => (
+                        gpui_kit::assets::IconName::CircleCheck,
+                        theme.success_pill_bg,
+                        theme.primary_foreground,
+                        theme.success_pill_border,
+                    ),
+                    BannerTone::Error => (
+                        gpui_kit::assets::IconName::CircleAlert,
+                        theme.danger,
+                        theme.foreground_on(theme.danger),
+                        theme.danger,
+                    ),
+                    BannerTone::Info => (
+                        gpui_kit::assets::IconName::Info,
+                        theme.popup_surface,
+                        theme.foreground,
+                        theme.border_strong,
+                    ),
+                };
+                win.child(
+                    deferred(
+                        div()
+                            .absolute()
+                            .bottom(px(14.0))
+                            .left_0()
+                            .right_0()
+                            .flex()
+                            .justify_center()
+                            .child(crate::theme::ui_surface::toast_pill(
+                                theme, icon, bg, fg, border, text,
+                            )),
+                    )
+                    .with_priority(10),
+                )
+            })
+    }
+}

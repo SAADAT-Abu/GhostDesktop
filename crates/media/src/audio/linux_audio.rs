@@ -714,7 +714,7 @@ pub fn detect_linux_monitor_source() -> Option<String> {
     }
 
     // Fallback check whether cpal directly exposes an input device with a monitor marker.
-    let host = cpal::default_host();
+    let host = super::default_audio_host();
     if let Ok(devices) = host.input_devices() {
         for dev in devices {
             if let Ok(desc) = dev.description() {

@@ -142,7 +142,7 @@ impl CpalMicrophoneCapturer {
     pub fn select_device(&mut self, device_selector: Option<&str>) -> Result<(), AppError> {
         let normalized = normalize_device_selector(device_selector);
         {
-            let host = cpal::default_host();
+            let host = super::default_audio_host();
             let _ = resolve_input_device(&host, normalized.as_deref())?;
         }
         self.stream = None;
@@ -303,7 +303,7 @@ fn build_microphone_capture_stream(
     device_selector: Option<&str>,
     invalidated: Arc<AtomicBool>,
 ) -> Result<(Stream, Receiver<RawPcmCaptureChunk>, CpalOutputErrorSink), AppError> {
-    let host = cpal::default_host();
+    let host = super::default_audio_host();
     let device = resolve_input_device(&host, device_selector)?;
     let supported = device.default_input_config().map_err(|err| {
         AppError::Media(format!("Failed to get the microphone input config: {err}"))

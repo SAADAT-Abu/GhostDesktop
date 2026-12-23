@@ -97,6 +97,35 @@ pub fn monotonic_now_us() -> u64 {
         .min(u128::from(u64::MAX)) as u64
 }
 
+/// Opens the system's sound host. All sound code must start here and not at `cpal::default_host`.
+///
+/// On Windows cpal keeps one `IMMDeviceEnumerator` for the whole process, but only the threads that
+/// use it keep COM alive. When the last of them ends, Windows unloads `MMDevApi.dll` and the next
+/// lookup crashes with an access violation. Holding one MTA reference keeps the DLL loaded.
+#[cfg(feature = "desktop")]
+pub fn default_audio_host() -> cpal::Host {
+    #[cfg(windows)]
+    keep_com_loaded();
+    cpal::default_host()
+}
+
+/// Takes one MTA reference and keeps it until the process exits. A failure is tried again on the
+/// next call.
+#[cfg(all(feature = "desktop", windows))]
+fn keep_com_loaded() {
+    static HELD: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
+    let mut held = HELD.lock().unwrap_or_else(|poison| poison.into_inner());
+    if *held {
+        return;
+    }
+    // SAFETY: takes no input; the returned cookie is dropped on purpose, because the reference is
+    // never given back.
+    match unsafe { windows::Win32::System::Com::CoIncrementMTAUsage() } {
+        Ok(_) => *held = true,
+        Err(err) => tracing::warn!("Could not keep the Windows sound component loaded: {err}"),
+    }
+}
+
 /// Probes whether this machine has real system audio loopback capture capability (Windows WASAPI
 /// render endpoint / macOS 14.2+ CoreAudio Tap / Linux `.monitor` source).
 ///
@@ -109,7 +138,7 @@ pub fn monotonic_now_us() -> u64 {
 pub fn has_audio_capture_endpoint() -> bool {
     #[cfg(windows)]
     {
-        let host = cpal::default_host();
+        let host = default_audio_host();
         host.default_output_device().is_some() || probe_virtual_speaker_output_device().is_some()
     }
     #[cfg(target_os = "macos")]
@@ -129,7 +158,7 @@ pub fn has_audio_capture_endpoint() -> bool {
 /// Probes whether this machine has an output audio endpoint usable for remote sound playback.
 #[cfg(feature = "desktop")]
 pub fn has_audio_playback_endpoint() -> bool {
-    let host = cpal::default_host();
+    let host = default_audio_host();
     host.default_output_device().is_some() || !enumerate_audio_output_devices().is_empty()
 }
 

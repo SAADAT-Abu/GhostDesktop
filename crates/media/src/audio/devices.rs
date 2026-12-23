@@ -628,7 +628,7 @@ where
 /// Enumerates every available audio playback (output) device on the current host (order-preserving
 /// deduped, default device first).
 pub fn enumerate_audio_output_devices() -> Vec<AudioDeviceInfo> {
-    let host = cpal::default_host();
+    let host = super::default_audio_host();
     let default_id = host
         .default_output_device()
         .map(|dev| DefaultEndpointIdentity::from_device(&dev));
@@ -641,7 +641,7 @@ pub fn enumerate_audio_output_devices() -> Vec<AudioDeviceInfo> {
 /// Enumerates every available microphone (input) device on the current host (order-preserving
 /// deduped, default device first).
 pub fn enumerate_audio_input_devices() -> Vec<AudioDeviceInfo> {
-    let host = cpal::default_host();
+    let host = super::default_audio_host();
     let default_id = host
         .default_input_device()
         .map(|dev| DefaultEndpointIdentity::from_device(&dev));

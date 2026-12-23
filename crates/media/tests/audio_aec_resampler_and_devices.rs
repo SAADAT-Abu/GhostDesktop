@@ -265,7 +265,7 @@ fn audio_device_selectors_isolate_output_from_microphone_and_enumerate_cleanly()
         );
     }
 
-    let host = cpal::default_host();
+    let host = ghostdesk_media::audio::default_audio_host();
     // Passing a nonexistent output device identifier must fail, strictly forbidding a silent
     // fallback.
     assert!(resolve_output_device(&host, Some("__nonexistent_output_endpoint_id__")).is_err());

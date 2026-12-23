@@ -209,7 +209,7 @@ impl CpalAudioCapturer {
     pub fn select_device(&mut self, device_selector: Option<&str>) -> Result<(), AppError> {
         let normalized = normalize_device_selector(device_selector);
         if let Some(target) = normalized.as_deref() {
-            let host = cpal::default_host();
+            let host = super::default_audio_host();
             let _ = resolve_output_device(&host, Some(target))?;
         }
         // First closes the old stream cleanly to release the underlying WASAPI/CPAL handles, then
@@ -400,7 +400,7 @@ fn open_loopback_backend(
         //   output device, only tries to find a virtual speaker output device;
         // - with `Some(sel)`, resolves a friendly name or ID through the output device list into an
         //   exact WASAPI Endpoint ID.
-        let host = cpal::default_host();
+        let host = super::default_audio_host();
         let resolved_endpoint_id = if let Some(sel) = device_selector {
             let dev = resolve_output_device(&host, Some(sel))?;
             Some(dev.id().map(|d| d.id().to_owned()).map_err(|err| {
@@ -424,7 +424,7 @@ fn open_loopback_backend(
         }
     }
 
-    let host = cpal::default_host();
+    let host = super::default_audio_host();
     let device = resolve_output_device(&host, device_selector)?;
     let supported = device.default_output_config().map_err(|err| {
         AppError::Media(format!(

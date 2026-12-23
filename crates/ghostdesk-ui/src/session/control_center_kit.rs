@@ -87,7 +87,7 @@ pub fn apple_segment_item(
         .flex_1()
         .min_w_0()
         .h(px(24.0))
-        .px(px(6.0))
+        .px(px(3.0))
         .rounded(px(5.5))
         .border_1()
         .border_color(if selected {

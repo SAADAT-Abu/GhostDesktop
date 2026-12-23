@@ -274,16 +274,10 @@ impl P2pUpgradeActionModel {
             P2pUpgradePhase::Unavailable => return None,
             _ if optimistic_probing => ("Traversing in background…", "Traversing…", true),
             P2pUpgradePhase::Probing => ("Traversing in background…", "Traversing…", true),
-            P2pUpgradePhase::Cooldown => (
-                "Retrying background maintenance",
-                "Try switching to P2P",
-                false,
-            ),
-            P2pUpgradePhase::Idle | P2pUpgradePhase::UpgradedDirect => (
-                "Direct connection not established",
-                "Try switching to P2P",
-                false,
-            ),
+            P2pUpgradePhase::Cooldown => ("Retrying in background", "Try P2P", false),
+            P2pUpgradePhase::Idle | P2pUpgradePhase::UpgradedDirect => {
+                ("No direct connection yet", "Try P2P", false)
+            }
         };
         Some(Self {
             status_text,

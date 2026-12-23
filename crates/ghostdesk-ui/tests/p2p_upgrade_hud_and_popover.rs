@@ -60,8 +60,8 @@ fn relay_action_matches_phase_and_copy_summary() {
     for (phase, status, label, disabled) in [
         (
             P2pUpgradePhase::Idle,
-            "Direct connection not established",
-            "Try switching to P2P",
+            "No direct connection yet",
+            "Try P2P",
             false,
         ),
         (
@@ -72,14 +72,14 @@ fn relay_action_matches_phase_and_copy_summary() {
         ),
         (
             P2pUpgradePhase::Cooldown,
-            "Retrying background maintenance",
-            "Try switching to P2P",
+            "Retrying in background",
+            "Try P2P",
             false,
         ),
         (
             P2pUpgradePhase::UpgradedDirect,
-            "Direct connection not established",
-            "Try switching to P2P",
+            "No direct connection yet",
+            "Try P2P",
             false,
         ),
     ] {

@@ -109,6 +109,8 @@ where
                 )
                 .child(
                     div()
+                        .min_w_0()
+                        .truncate()
                         .text_size(if compact {
                             theme.text_xs
                         } else {
@@ -122,6 +124,7 @@ where
         .child(
             div()
                 .flex_shrink_0()
+                .whitespace_nowrap()
                 .flex()
                 .items_center()
                 .gap(px(5.0))

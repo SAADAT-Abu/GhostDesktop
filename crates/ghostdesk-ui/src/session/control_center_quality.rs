@@ -73,7 +73,7 @@ pub(crate) fn render_quality_tab(
         ))
         .child(bitrate_pill(
             "cc-q-br-high",
-            "High bitrate",
+            "High",
             BitrateChoice::Preset(BitrateChoice::ORIGINAL_KBPS),
             choice == BitrateChoice::Preset(BitrateChoice::ORIGINAL_KBPS),
             theme,

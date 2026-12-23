@@ -23,6 +23,7 @@ use crate::{
     console::{
         ConsoleNav, MainConsoleView, NoticeKind,
         quick_assist::{compact_ticket, format_pin},
+        quick_assist_lan::INVITE_PIN_LABEL,
         settings_tabs::{SettingStatusTone, setting_status_indicator},
         settings_view::SettingsTab,
     },
@@ -709,8 +710,9 @@ fn copy_verified_share_bundle(view: &mut MainConsoleView, cx: &mut Context<MainC
         view.show_notice(NoticeKind::Info, CREDENTIAL_NOT_READY_NOTICE, cx);
         return;
     }
+    // The space before each line break keeps the parts separate where a paste drops line breaks.
     let bundle = format!(
-        "GhostDesk quick connect\nTicket: {latest}\nPIN: {}",
+        "GhostDesk quick connect \nTicket: {latest} \n{INVITE_PIN_LABEL}: {}",
         format_pin(&latest_pin)
     );
     view.copy_text(

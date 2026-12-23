@@ -2,8 +2,8 @@
 
 use ghostdesk_domain::{AccessMode, DeviceOs};
 use gpui_kit::{
-    Anchor, AnyElement, Context, FontWeight, MouseButton, MouseDownEvent, SharedString, Window,
-    anchored,
+    Anchor, AnyElement, Context, FontWeight, MouseButton, MouseDownEvent, Pixels, SharedString,
+    Window, anchored,
     assets::IconName,
     component::{Icon, tooltip::Tooltip},
     deferred, div,
@@ -52,6 +52,7 @@ pub struct TopbarLayoutPolicy {
     pub show_security_trigger: bool,
     pub show_control_center_label: bool,
     pub show_signal_indicator: bool,
+    pub show_fullscreen_button: bool,
 }
 
 pub fn compute_topbar_layout_policy(
@@ -67,6 +68,8 @@ pub fn compute_topbar_layout_policy(
         show_security_trigger: true,
         show_control_center_label: !mini_window_mode && viewport_width_px >= 680.0,
         show_signal_indicator: !mini_window_mode || viewport_width_px >= 500.0,
+        // The mini window keeps its width for display tabs; it offers "Restore" instead.
+        show_fullscreen_button: !mini_window_mode,
     }
 }
 
@@ -119,6 +122,9 @@ pub fn estimate_topbar_left_tabs_budget_px(
     } else {
         icon_btn_w
     });
+    if policy.show_fullscreen_button {
+        add_item(icon_btn_w);
+    }
 
     let win_ctrl_total = if budget.show_right_window_controls {
         budget.right_controls_width_px + 9.0
@@ -127,6 +133,40 @@ pub fn estimate_topbar_left_tabs_budget_px(
     };
 
     (viewport_width_px - left_fixed - right_items_w - win_ctrl_total).max(0.0)
+}
+
+/// Enters exclusive full screen. The topbar is hidden there, so leaving is handled by the
+/// floating full-screen bar.
+fn render_fullscreen_button(
+    width: Pixels,
+    theme: ThemeTokens,
+    cx: &mut Context<RemoteSessionView>,
+) -> AnyElement {
+    let tip = SharedString::from(format!(
+        "Full screen ({})",
+        format_local_shortcut(LocalShortcutAction::ToggleFullscreen)
+    ));
+    div()
+        .id("session-fullscreen-toggle")
+        .titlebar_occlude()
+        .w(width)
+        .h(px(26.0))
+        .rounded(theme.radius_ctrl)
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .text_color(theme.foreground)
+        .hover(move |style| style.bg(theme.hover))
+        .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(cx.listener(|view, _, window, cx| {
+            view.toggle_fullscreen(window, cx);
+            cx.stop_propagation();
+        }))
+        .child(Icon::new(IconName::Maximize2).size(px(14.0)))
+        .into_any_element()
 }
 
 fn dismiss_topbar_popover_on_drag(
@@ -479,6 +519,9 @@ pub fn render(
                         }))
                         .child(Icon::new(IconName::SlidersHorizontal).size(px(14.0)))
                         .when(show_label, |btn| btn.child("Control center"))
+                })
+                .when(layout_policy.show_fullscreen_button, |right| {
+                    right.child(render_fullscreen_button(btn_w, theme, cx))
                 })
                 .when(budget.show_right_window_controls, |right| {
                     right

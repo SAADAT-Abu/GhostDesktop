@@ -266,7 +266,7 @@ pub fn render(
                 .gap(px(10.0))
                 .child(body_content),
         )
-        .child(render_pinned_footer(multi_display, fullscreen, theme, cx));
+        .child(render_pinned_footer(multi_display, theme, cx));
 
     let mut backdrop = div()
         .id("session-control-center-layer")
@@ -378,7 +378,6 @@ fn render_segmented_header(
 
 fn render_pinned_footer(
     multi_display: bool,
-    fullscreen: bool,
     theme: ThemeTokens,
     cx: &mut Context<RemoteSessionView>,
 ) -> AnyElement {
@@ -417,32 +416,12 @@ fn render_pinned_footer(
                             );
                         }
                     }),
-                ))
-                .child(apple_action_button(
-                    "cc-footer-fullscreen",
-                    Some(if fullscreen {
-                        IconName::Minimize2
-                    } else {
-                        IconName::Maximize2
-                    }),
-                    if fullscreen {
-                        "Exit full screen"
-                    } else {
-                        "Full screen"
-                    },
-                    false,
-                    false,
-                    theme,
-                    cx.listener(|view, _, window, cx| {
-                        view.close_control_center_with_focus(window, cx);
-                        view.toggle_fullscreen(window, cx);
-                    }),
                 )),
         )
         .child(apple_action_button(
             "cc-footer-disconnect",
             Some(IconName::LogOut),
-            "End remote control",
+            "End Control",
             true,
             false,
             theme,

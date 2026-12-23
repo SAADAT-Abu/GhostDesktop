@@ -1067,7 +1067,7 @@ async fn unattended_password_timeout_still_completes_local_checkpoint_restore() 
     .expect("join blocking op")
     .expect_err("forward deadline timeout must return error");
     assert!(
-        err.contains("Timeout"),
+        err.contains("timed out"),
         "expected timeout error with rollback result, got: {err}"
     );
     assert!(

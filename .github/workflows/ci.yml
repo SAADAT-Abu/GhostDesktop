@@ -78,6 +78,17 @@ jobs:
           rustc -Vv
           cargo -V
 
+      # Linux and Windows accept any 127.0.0.0/8 address; macOS only has 127.0.0.1. The NAT
+      # simulator in the transport tests gives each simulated gateway its own loopback address.
+      - name: Add loopback addresses for the NAT simulator on macOS
+        if: runner.os == 'macOS'
+        run: |
+          for subnet in $(seq 40 219); do
+            for host in 1 2; do
+              sudo ifconfig lo0 alias "127.20.${subnet}.${host}" up
+            done
+          done
+
       - name: Cache Rust build artifacts
         uses: Swatinem/rust-cache@v2
         with:

@@ -76,6 +76,7 @@ fn mini_mode_topbar_layout_exposes_restore_and_prevents_520px_overflow() {
         "in mini mode the control center shows only an icon + tooltip to preserve left tab pixel budget"
     );
     assert!(mini.show_signal_indicator);
+    assert!(!mini.show_fullscreen_button);
 
     let win_budget_42 =
         estimate_topbar_left_tabs_budget_px(520.0, true, DeviceOs::Windows, 42.0, 3);
@@ -103,6 +104,17 @@ fn mini_mode_topbar_layout_exposes_restore_and_prevents_520px_overflow() {
     assert!(regular.show_security_trigger);
     assert!(regular.show_control_center_label);
     assert!(regular.show_signal_indicator);
+    assert!(regular.show_fullscreen_button);
+
+    // The narrowest regular window still keeps the full-screen button and room for a display tab.
+    let narrow = compute_topbar_layout_policy(640.0, false);
+    assert!(narrow.show_fullscreen_button);
+    let narrow_budget =
+        estimate_topbar_left_tabs_budget_px(640.0, false, DeviceOs::Windows, 46.0, 3);
+    assert!(
+        narrow_budget >= 120.0,
+        "640px left display tab slot budget is insufficient: {narrow_budget}px"
+    );
 }
 
 #[test]

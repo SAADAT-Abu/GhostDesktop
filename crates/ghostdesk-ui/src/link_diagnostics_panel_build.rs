@@ -95,7 +95,7 @@ impl LinkDiagPanelModel {
             (
                 DiagHealthLevel::Warning,
                 DiagVisualTone::Neutral,
-                "Via relay · not diagnosed",
+                "Via relay",
             )
         } else {
             (

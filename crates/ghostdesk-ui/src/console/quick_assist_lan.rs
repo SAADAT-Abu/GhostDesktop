@@ -162,6 +162,9 @@ pub fn render_lan_discovery_card(
     card.into_any_element()
 }
 
+/// PIN label used in a copied invite; the parser relies on the same text.
+pub(super) const INVITE_PIN_LABEL: &str = "PIN";
+
 pub fn parse_assist_share_input(raw: &str) -> (String, Option<String>) {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -171,12 +174,20 @@ pub fn parse_assist_share_input(raw: &str) -> (String, Option<String>) {
     let prefix = ghostdesk_application::directory::device_service::SHARE_TICKET_PREFIX;
     if let Some(start) = trimmed.find(prefix) {
         let rest = &trimmed[start..];
-        let ticket_len = rest
-            .char_indices()
-            .take_while(|(_, ch)| is_ticket_char(*ch))
-            .last()
-            .map(|(idx, ch)| idx + ch.len_utf8())
-            .unwrap_or(0);
+        let payload = &rest[prefix.len()..];
+        let payload_len = payload
+            .find(|ch: char| !is_ticket_char(ch))
+            .unwrap_or(payload.len());
+        // Single-line inputs drop line breaks on paste, so the invite's "PIN:" label can end up
+        // glued to the ticket. A colon never occurs in the payload, so it marks that label.
+        let payload_len = if payload[payload_len..].starts_with(':') {
+            payload[..payload_len]
+                .strip_suffix(INVITE_PIN_LABEL)
+                .map_or(payload_len, str::len)
+        } else {
+            payload_len
+        };
+        let ticket_len = prefix.len() + payload_len;
         if ticket_len > prefix.len() {
             let ticket = rest[..ticket_len].to_owned();
             let surrounding = format!("{} {}", &trimmed[..start], &rest[ticket_len..]);
@@ -195,7 +206,7 @@ pub fn parse_assist_share_input(raw: &str) -> (String, Option<String>) {
 }
 
 fn is_ticket_char(ch: char) -> bool {
-    ch.is_ascii_alphanumeric() || matches!(ch, ':' | '-' | '_' | '.' | '+' | '/' | '=')
+    ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.' | '+' | '/' | '=')
 }
 
 fn extract_pin_from_text(text: &str) -> Option<String> {

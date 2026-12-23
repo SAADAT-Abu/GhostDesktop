@@ -26,14 +26,22 @@ pub(super) fn render(
         .flex()
         .items_center()
         .justify_between()
+        .gap(px(8.0))
         .whitespace_nowrap()
         .text_size(theme.text_xs)
         .text_color(theme.muted)
-        .child(action.status_text)
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .child(action.status_text),
+        )
         .child(
             Button::new("net-pop-upgrade-p2p")
                 .xsmall()
                 .outline()
+                .flex_shrink_0()
                 .custom(
                     ButtonCustomVariant::new(cx)
                         .color(theme.border_strong)

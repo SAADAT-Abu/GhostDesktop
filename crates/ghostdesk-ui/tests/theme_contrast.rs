@@ -251,6 +251,21 @@ fn brand_logo_asset_and_assist_pin_formatting_meet_visual_contracts() {
     assert_eq!(ticket, "gd1:0123456789abcdef");
     assert_eq!(pin.as_deref(), Some("847291"));
 
+    // Single-line inputs drop line breaks on paste, which glues the ticket to the PIN label.
+    for glued in [
+        "GhostDesk quick connectTicket: gd1:0123456789abcdefPIN: 847 291",
+        "GhostDesk quick connect Ticket: gd1:0123456789abcdef PIN: 847 291",
+        "gd1:0123456789abcdefPIN:847291",
+    ] {
+        let (ticket, pin) = ghostdesk_ui::console::quick_assist::parse_assist_share_input(glued);
+        assert_eq!(ticket, "gd1:0123456789abcdef", "pasted: {glued}");
+        assert_eq!(pin.as_deref(), Some("847291"), "pasted: {glued}");
+    }
+    let (ticket_ending_in_label, pin_after_label) =
+        ghostdesk_ui::console::quick_assist::parse_assist_share_input("gd1:0123456789PIN");
+    assert_eq!(ticket_ending_in_label, "gd1:0123456789PIN");
+    assert_eq!(pin_after_label, None);
+
     let (ticket_inline, pin_inline) =
         ghostdesk_ui::console::quick_assist::parse_assist_share_input("gd1:abc-def_123456 902314");
     assert_eq!(ticket_inline, "gd1:abc-def_123456");

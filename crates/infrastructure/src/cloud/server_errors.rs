@@ -67,6 +67,10 @@ pub(super) fn parse_server_error(status: StatusCode, body: &[u8]) -> ServerReque
     ServerRequestError {
         message: if kind.is_some() {
             raw.into_owned()
+        } else if status == StatusCode::NOT_FOUND {
+            // Without the JSON envelope the address belongs to some other web service; entering
+            // the relay address here is the usual mistake.
+            "This address is not a GhostDesk account server (HTTP 404). A relay address belongs in Settings → Network → “P2P transport & relay policy”".to_owned()
         } else {
             format!(
                 "The self-hosted server returned an unexpected status HTTP {}",

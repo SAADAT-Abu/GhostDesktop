@@ -15,7 +15,7 @@ pub use model::{
 
 use ghostdesk_domain::TelemetrySnapshot;
 use gpui_kit::{
-    AnyElement, Context, FontWeight, Hsla, MouseButton, SharedString, Window,
+    AnyElement, Context, FontWeight, Hsla, MouseButton, Pixels, SharedString, Window,
     assets::IconName,
     component::{Icon, tooltip::Tooltip},
     div,
@@ -36,6 +36,10 @@ use crate::{
     },
     window_drag::TitlebarInteractiveExt,
 };
+
+/// Fits the longest label ("Encrypted channel:") and a full IPv4 address with port.
+const NETWORK_POPOVER_WIDTH: Pixels = px(320.0);
+const STAT_LABEL_WIDTH: Pixels = px(116.0);
 
 pub const fn signal_tone_color(tone: SignalQualityTone, theme: ThemeTokens) -> Hsla {
     match tone {
@@ -212,7 +216,7 @@ pub fn render_network_stats_popover(
         (f32::from(crate::theme::ui_surface::content_size(window).height) - 48.0).max(80.0);
     let copy_summary = model.format_copy_summary();
 
-    let panel = popup_surface(theme, px(284.0))
+    let panel = popup_surface(theme, NETWORK_POPOVER_WIDTH)
         .id("session-network-popover-scroll")
         .px(px(8.0))
         .py(px(10.0))
@@ -463,8 +467,9 @@ fn stat_row(
         .line_height(px(18.0))
         .child(
             div()
-                .w(px(86.0))
+                .w(STAT_LABEL_WIDTH)
                 .flex_shrink_0()
+                .whitespace_nowrap()
                 .text_size(theme.text_xs)
                 .text_color(theme.muted)
                 .child(label),

@@ -168,6 +168,7 @@ jobs:
             patchelf \
             desktop-file-utils \
             squashfs-tools \
+            rpm \
             libasound2-dev \
             libx11-dev \
             libxcb1-dev \
@@ -192,6 +193,15 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: choco install innosetup --version=6.7.1 -y --no-progress
+
+      - name: Install nasm for fast software video on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          choco install nasm -y --no-progress
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "$env:ProgramFiles\NASM\nasm.exe" -v
+          "$env:ProgramFiles\NASM" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
 
       - name: Configure and verify macOS build environment
         if: runner.os == 'macOS'
@@ -324,7 +334,7 @@ jobs:
             done
           } || echo "warning: minimum macOS version diagnostic failed; continuing" >&2
 
-      - name: Package and smoke-test Linux AppImage and DEB
+      - name: Package and smoke-test Linux AppImage, DEB and RPM
         if: matrix.platform == 'linux-x86_64'
         shell: bash
         env:
@@ -336,6 +346,10 @@ jobs:
           bash scripts/smoke-linux-installers.sh \
             "dist/GhostDesk-v${RELEASE_VERSION}-linux-x86_64.AppImage" \
             "dist/GhostDesk-v${RELEASE_VERSION}-linux-x86_64.deb" \
+            "$RELEASE_VERSION"
+          bash scripts/package-linux-rpm.sh "$RELEASE_VERSION" dist "${{ matrix.target }}"
+          bash scripts/smoke-linux-rpm.sh \
+            "dist/GhostDesk-v${RELEASE_VERSION}-linux-x86_64.rpm" \
             "$RELEASE_VERSION"
 
       - name: Upload platform installer artifacts

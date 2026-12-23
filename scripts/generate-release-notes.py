@@ -77,7 +77,9 @@ def render_download_section(tag: str) -> list[str]:
         f"- **Windows x64**: `GhostDesk-{tag}-windows-x86_64-setup.exe` (installer with the desktop app and the optional `ghostdesk-host` service)",
         f"- **macOS Apple Silicon**: `GhostDesk-{tag}-macos-aarch64.dmg` (macOS 13.0 or later, system audio needs 14.2+; open the DMG and drag it to Applications; `GhostDesk-{tag}-macos-aarch64.app.tar.gz` is for in-app updates)",
         f"- **macOS Intel (x64)**: `GhostDesk-{tag}-macos-x86_64.dmg` (macOS 13.0 or later, system audio needs 14.2+; open the DMG and drag it to Applications; `GhostDesk-{tag}-macos-x86_64.app.tar.gz` is for in-app updates)",
-        f"- **Linux x64**: `GhostDesk-{tag}-linux-x86_64.AppImage` (runs directly and updates itself) or `GhostDesk-{tag}-linux-x86_64.deb` (Debian / Ubuntu package)",
+        f"- **Linux x64**: `GhostDesk-{tag}-linux-x86_64.AppImage` (runs directly and updates itself; use a package below for login screen access)",
+        f"- **Fedora x64**: `GhostDesk-{tag}-linux-x86_64.rpm` (install with `sudo dnf install ./GhostDesk-{tag}-linux-x86_64.rpm`)",
+        f"- **Ubuntu / Debian x64**: `GhostDesk-{tag}-linux-x86_64.deb` (Ubuntu 22.04 or later; install with `sudo apt install ./GhostDesk-{tag}-linux-x86_64.deb`)",
         "- **Signed manifest and checksums**: `ghostdesk-update-manifest.json` (Ed25519-signed update manifest) and `SHA256SUMS.txt`",
     ]
 

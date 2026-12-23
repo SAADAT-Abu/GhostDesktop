@@ -51,6 +51,7 @@ def main() -> None:
         (dist / f"GhostDesk-{tag}-windows-x86_64-setup.exe").write_bytes(b"MZ-fake-inno-installer")
         (dist / f"GhostDesk-{tag}-macos-aarch64.app.tar.gz").write_bytes(mac_arm_bytes)
         (dist / f"GhostDesk-{tag}-macos-aarch64.dmg").write_bytes(b"fake-macos-arm64-dmg")
+        (dist / f"GhostDesk-{tag}-linux-x86_64.rpm").write_bytes(b"fake-linux-rpm")
         (dist / f"GhostDesk-{tag}-macos-x86_64.app.tar.gz").write_bytes(mac_x64_bytes)
         (dist / f"GhostDesk-{tag}-macos-x86_64.dmg").write_bytes(b"fake-macos-x86_64-dmg")
         (dist / f"GhostDesk-{tag}-linux-x86_64.AppImage").write_bytes(b"\x7fELF-fake-appimage")

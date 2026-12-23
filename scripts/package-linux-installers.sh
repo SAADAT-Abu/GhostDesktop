@@ -117,7 +117,7 @@ Priority: optional
 Architecture: amd64
 Maintainer: kongweiguang
 Depends: libc6, libasound2 | libasound2t64, libxcb1, libxkbcommon0, libxkbcommon-x11-0, libxcb-xkb1, libvulkan1
-Recommends: mesa-vulkan-drivers
+Recommends: mesa-vulkan-drivers, libegl1, pkexec | policykit-1
 Description: Native P2P Remote Desktop built with Rust and GPUI
  GhostDesk is a cross-platform remote desktop client and host powered by Iroh P2P and GPUI.
 EOF

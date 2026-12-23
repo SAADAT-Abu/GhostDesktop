@@ -39,6 +39,7 @@ COMPANION_INSTALLER_SUFFIXES: tuple[str, ...] = (
     "macos-aarch64.dmg",
     "macos-x86_64.dmg",
     "linux-x86_64.deb",
+    "linux-x86_64.rpm",
 )
 
 

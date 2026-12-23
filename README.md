@@ -36,6 +36,18 @@ GhostDesk uses its own network name, ticket prefix (`gd1:`) and data folder. **I
   <img src="docs/assets/readme/console-light.png" width="49%" alt="Device page in the light theme" />
 </p>
 
+## Install
+
+Get the file for your computer from the [Releases page](https://github.com/SAADAT-Abu/GhostDesktop/releases):
+
+- **Fedora**: the `.rpm`, then `sudo dnf install ./GhostDesk-*.rpm`
+- **Ubuntu 22.04 or later**: the `.deb`, then `sudo apt install ./GhostDesk-*.deb`
+- **Other Linux**: the `.AppImage`. Login screen access needs one of the packages above.
+- **macOS 13 or later**: the `.dmg` for Apple Silicon (`aarch64`) or Intel (`x86_64`)
+- **Windows**: the `setup.exe`
+
+The Windows and macOS files are not signed by a registered developer, so the system warns you the first time you open them.
+
 ## Build and run
 
 There are no ready-made downloads yet, so build it from source. You need [Rust](https://rustup.rs); the right version is picked up from `rust-toolchain.toml`. Linux also needs the development packages listed in [ci.yml](.github/workflows/ci.yml). On Intel and AMD computers also install [`nasm`](https://www.nasm.us): without it, software video is about three times slower. If you add it after a first build, run `cargo clean --release -p openh264-sys2` once.

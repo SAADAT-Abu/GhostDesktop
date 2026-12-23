@@ -4,7 +4,7 @@
   <img src="resources/icons/ghostdesk-256.png" width="112" height="112" alt="GhostDesk logo" />
   <h1>GhostDesk</h1>
   <p><strong>Control your computers from anywhere, over an end-to-end encrypted connection.</strong></p>
-  <p>Native remote desktop written in Rust. No account needed.</p>
+  <p>Native remote desktop written in Rust.</p>
 </div>
 
 > **GhostDesk is a fork of [nnDesk](https://github.com/kongweiguang/nndesk) by [kongweiguang](https://github.com/kongweiguang).**
@@ -21,15 +21,6 @@
 - **Direct first**: computers connect straight to each other when they can, and fall back to an encrypted relay when they can't. A relay never sees your screen, input or files.
 - **Linux login screen**: reach a computer before anybody signed in, with an optional system service.
 - **Your own relay**: point the app at a self-hosted [iroh relay](https://github.com/n0-computer/iroh) when the free ones are too slow.
-
-## What this fork changes
-
-- English interface and code comments
-- New name, icon and neon theme, with light and dark versions
-- Layout fixes for small windows and for Linux window frames
-- A limit on wrong PIN attempts that applies across all callers
-
-GhostDesk uses its own network name, ticket prefix (`gd1:`) and data folder. **It can't connect to nnDesk**, so both computers must run GhostDesk.
 
 <p align="center">
   <img src="docs/assets/readme/quick-connect.png" width="49%" alt="Quick connect page with a ticket and temporary PIN" />
@@ -49,8 +40,6 @@ Get the file for your computer from the [Releases page](https://github.com/SAADA
 The Windows and macOS files are not signed by a registered developer, so the system warns you the first time you open them.
 
 ## Build and run
-
-There are no ready-made downloads yet, so build it from source. You need [Rust](https://rustup.rs); the right version is picked up from `rust-toolchain.toml`. Linux also needs the development packages listed in [ci.yml](.github/workflows/ci.yml). On Intel and AMD computers also install [`nasm`](https://www.nasm.us): without it, software video is about three times slower. If you add it after a first build, run `cargo clean --release -p openh264-sys2` once.
 
 ```bash
 git clone https://github.com/SAADAT-Abu/GhostDesktop.git
@@ -128,4 +117,4 @@ Settings and saved devices are kept in `~/.ghostdesk` (`~/.ghostdesk-dev` for de
 
 ## License
 
-[GPL-3.0-or-later](LICENSE), the same as nnDesk.
+[GPL-3.0-or-later](LICENSE)

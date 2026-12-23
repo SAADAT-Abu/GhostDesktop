@@ -7,7 +7,7 @@ use ghostdesk_infrastructure::UNATTENDED_PASSWORD_HASH_KEY;
 use tracing::warn;
 use zeroize::Zeroizing;
 
-use super::{DesktopUiBridge, await_off_gui};
+use super::{DesktopUiBridge, await_off_gui, login_screen};
 use crate::{
     desktop_prefs::PreferencesFence,
     runtime::{DesktopRuntime, UNATTENDED_CHALLENGE_SECRET_VAULT_KEY, WindowCommand},
@@ -269,6 +269,15 @@ impl DesktopUiBridge {
         let cleared = trimmed.is_empty();
         let fallback_to_pin = cleared && fallback_to_pin_only;
         let rt = Arc::clone(&self.runtime);
+        let login_screen = login_screen::shares_password(&rt);
+        if login_screen {
+            if cleared {
+                return Err(
+                    "Turn off login screen access first, because it uses this password".to_owned(),
+                );
+            }
+            login_screen::check_password_length(&trimmed)?;
+        }
         let fut = async move {
             let forward_deadline = tokio::time::Instant::now() + operation_timeout;
             let _op_guard =
@@ -277,6 +286,11 @@ impl DesktopUiBridge {
                     .map_err(|_| {
                         "The unattended password operation timed out. Please retry later".to_owned()
                     })?;
+            // First, because only this step can be cancelled; then neither password has changed.
+            if login_screen {
+                login_screen::apply_password(&rt, Zeroizing::new(trimmed.clone()), false).await?;
+            }
+            let forward_deadline = tokio::time::Instant::now() + operation_timeout;
             let auto_both = !cleared && !rt.prefs.has_explicit_assist_auth_mode();
             let prev_auth_mode = rt.prefs.ui_preferences().assist_auth_mode;
             let checkpoint =
@@ -467,6 +481,17 @@ impl DesktopUiBridge {
                 }
             }
             Ok(())
+        };
+        let fut = async move {
+            fut.await.map_err(|err: String| {
+                if login_screen && !err.starts_with("Cancelled") {
+                    format!(
+                        "{err}. Save the password again so that the login screen uses the same one"
+                    )
+                } else {
+                    err
+                }
+            })
         };
         if is_real_gui_thread() {
             let rt_notify = Arc::clone(&self.runtime);

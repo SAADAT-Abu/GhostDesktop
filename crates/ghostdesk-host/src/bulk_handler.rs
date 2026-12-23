@@ -49,6 +49,8 @@ pub struct BulkRxDeps {
     pub terminal_backend: RemoteTerminalBackend,
     pub granted_mode: AccessMode,
     pub allow_file_transfer: bool,
+    /// Refuses every bulk channel, whatever the other permissions say.
+    pub screen_only: bool,
     pub cancel: CancellationToken,
 }
 
@@ -119,19 +121,28 @@ pub fn spawn_bulk_rx_task(deps: BulkRxDeps) -> JoinHandle<()> {
     })
 }
 
+pub const SCREEN_ONLY_REFUSAL: &str =
+    "Login screen access offers only the screen, keyboard and mouse";
+
+/// Why a session may not open any bulk channel (files, terminal, port forwarding), if so.
+pub fn bulk_refusal(screen_only: bool, granted_mode: AccessMode) -> Option<&'static str> {
+    if screen_only {
+        Some(SCREEN_ONLY_REFUSAL)
+    } else if granted_mode != AccessMode::FullControl {
+        Some("View-only sessions cannot run this bulk channel operation")
+    } else {
+        None
+    }
+}
+
 pub(crate) async fn handle_bulk_stream(
     kind: BulkChannelKind,
     stream: Box<dyn BulkStream>,
     deps: BulkRxDeps,
 ) {
     let _ = &deps.file_transfer;
-    if deps.granted_mode != AccessMode::FullControl {
-        reject_unauthorized_bulk_stream(
-            kind,
-            &*stream,
-            "View-only sessions cannot run this bulk channel operation",
-        )
-        .await;
+    if let Some(reason) = bulk_refusal(deps.screen_only, deps.granted_mode) {
+        reject_unauthorized_bulk_stream(kind, &*stream, reason).await;
         let _ = stream.close().await;
         return;
     }

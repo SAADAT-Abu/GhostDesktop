@@ -8,7 +8,7 @@
 </div>
 
 > **GhostDesk is a fork of [nnDesk](https://github.com/kongweiguang/nndesk) by [kongweiguang](https://github.com/kongweiguang).**
-> The remote desktop engine, its architecture and most of the code come from that project. If you find GhostDesk useful, please give the original a star.
+> The remote desktop engine and architecture come from that project. If you find GhostDesk useful, please give the original a star aswell.
 
 ![GhostDesk device page in the dark theme](docs/assets/readme/console-dark.png)
 
@@ -19,6 +19,7 @@
 - **Nearby devices**: computers on the same network appear automatically.
 - **File transfer, terminal and port forwarding**: built in.
 - **Direct first**: computers connect straight to each other when they can, and fall back to an encrypted relay when they can't. A relay never sees your screen, input or files.
+- **Linux login screen**: reach a computer before anybody signed in, with an optional system service.
 - **Your own relay**: point the app at a self-hosted [iroh relay](https://github.com/n0-computer/iroh) when the free ones are too slow.
 
 ## What this fork changes
@@ -37,7 +38,7 @@ GhostDesk uses its own network name, ticket prefix (`gd1:`) and data folder. **I
 
 ## Build and run
 
-There are no ready-made downloads yet, so build it from source. You need [Rust](https://rustup.rs); the right version is picked up from `rust-toolchain.toml`. Linux also needs the development packages listed in [ci.yml](.github/workflows/ci.yml). Installing `nasm` is optional and makes software video faster.
+There are no ready-made downloads yet, so build it from source. You need [Rust](https://rustup.rs); the right version is picked up from `rust-toolchain.toml`. Linux also needs the development packages listed in [ci.yml](.github/workflows/ci.yml). On Intel and AMD computers also install [`nasm`](https://www.nasm.us): without it, software video is about three times slower. If you add it after a first build, run `cargo clean --release -p openh264-sys2` once.
 
 ```bash
 git clone https://github.com/SAADAT-Abu/GhostDesktop.git
@@ -64,6 +65,28 @@ cargo run --release -p ghostdesk-host -- --run-console
 1. Run `iroh-relay` 1.5 on a server with a domain name and a TLS certificate. Open TCP 443 and UDP 7842.
 2. On both computers, go to **Settings → Network → Self-hosted private relay**, paste the relay's `https://` address and choose **Apply address**.
 3. Copy a new invite. Old ones still point to the previous relay.
+
+### Reach the Linux login screen
+
+The app itself only runs after somebody signed in. To connect earlier, for example after a restart, install the system service on the computer you want to control:
+
+1. Build both programs: `cargo build --release -p ghostdesk-desktop -p ghostdesk-host`
+2. In the app, open **Settings → Security** and save an unattended password of at least 10 characters.
+3. Turn on **Login screen access** and confirm with your administrator password.
+4. Choose **Copy ticket**, and use it with the unattended password on the other computer. The ticket stays the same.
+
+Without the app, for example on a server, use the terminal instead:
+
+```bash
+sudo target/release/ghostdesk-host --install-service
+```
+
+Add `--relay-url https://relay.example` if you use your own relay. The command asks for the password and prints the ticket.
+
+- The service shows the screen and takes keyboard and mouse input. Files, terminal, port forwarding, clipboard and sound are switched off in it, because it runs with administrator rights.
+- It keeps working after sign-in. The app on the same computer is a separate device with its own ticket.
+- An encrypted disk asks for its password before any service starts, so that screen can't be reached.
+- To update the service, run the terminal command again and press Enter to keep the password. Turning it off in the app, or `sudo ghostdesk-host --uninstall-service`, removes it with its password and ticket.
 
 ## Platforms
 

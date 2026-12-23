@@ -81,6 +81,7 @@ pub type InjectorFactoryFn =
 pub struct SessionPumpDeps {
     pub config_root: Option<PathBuf>,
     pub is_system_service: bool,
+    pub screen_only: bool,
     pub viewport_fit: Option<Arc<ghostdesk_infrastructure::HostViewportFitController>>,
     pub orchestrator: Arc<HostSessionOrchestrator>,
     pub file_transfer: Arc<FileTransferService>,
@@ -492,6 +493,7 @@ pub async fn spawn_session_pumps(
             terminal_backend: deps.terminal_backend.clone(),
             granted_mode: record.granted_mode,
             allow_file_transfer: deps.allow_file_transfer,
+            screen_only: deps.screen_only,
             cancel: session_cancel.clone(),
         }));
     }

@@ -663,6 +663,9 @@ impl InputInjectorFactory {
                     let injector = linux_xtest::X11XTestInjector::new(displays)?;
                     Ok(Box::new(injector))
                 }
+                LinuxDisplayBackend::Kms => {
+                    Ok(Box::new(linux_uinput::LinuxUinputInjector::new(displays)?))
+                }
             }
         }
         #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]

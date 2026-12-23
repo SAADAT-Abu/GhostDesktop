@@ -73,6 +73,7 @@ str0m = { version = "0.26", default-features = false, features = ["rust-crypto"]
 
 cc = "1"
 cpal = "0.18"
+drm = "0.15"
 evdev = "0.13"
 libc = "0.2"
 libloading = "0.8"

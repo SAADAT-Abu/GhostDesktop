@@ -37,6 +37,8 @@ pub struct HostCliOptions {
     pub loopback_only: bool,
     pub disable_hw_codec: bool,
     pub terminal_pipe: Option<String>,
+    /// Private relay for the Linux login screen service.
+    pub relay_url: Option<String>,
 }
 
 impl Default for HostCliOptions {
@@ -48,6 +50,7 @@ impl Default for HostCliOptions {
             loopback_only: false,
             disable_hw_codec: false,
             terminal_pipe: None,
+            relay_url: None,
         }
     }
 }
@@ -81,6 +84,7 @@ where
     let mut terminal_pipe: Option<String> = None;
     let mut helper_user_sid: Option<String> = None;
     let mut driver_dir: Option<PathBuf> = None;
+    let mut relay_url: Option<String> = None;
 
     let mut iter = args.into_iter().map(|s| s.as_ref().to_owned());
     while let Some(arg) = iter.next() {
@@ -115,6 +119,16 @@ where
                     return Err("The `--driver-dir` directory path cannot be empty".to_owned());
                 }
                 driver_dir = Some(PathBuf::from(raw));
+            }
+            "--relay-url" => {
+                let raw = iter
+                    .next()
+                    .ok_or_else(|| "The `--relay-url` argument is missing an address".to_owned())?;
+                let trimmed = raw.trim().trim_end_matches('/');
+                if !trimmed.starts_with("https://") || trimmed.len() <= "https://".len() {
+                    return Err("The `--relay-url` address must start with https://".to_owned());
+                }
+                relay_url = Some(trimmed.to_owned());
             }
             "--loopback-only" => {
                 loopback_only = true;
@@ -190,6 +204,10 @@ where
         return Err("`--driver-dir` can only be used with `--setup-vdd`".to_owned());
     }
 
+    if relay_url.is_some() && selected_tag != PendingModeTag::InstallService {
+        return Err("`--relay-url` can only be used with `--install-service`".to_owned());
+    }
+
     let resolved_mode = match selected_tag {
         PendingModeTag::RunWorker => {
             if helper_user_sid.is_some() {
@@ -249,6 +267,7 @@ where
         loopback_only,
         disable_hw_codec,
         terminal_pipe,
+        relay_url,
     })
 }
 
@@ -262,6 +281,7 @@ Usage:\n\
   ghostdesk-host --terminal-helper --session-id <ID> --terminal-pipe <PIPE> --user-sid <SID> [--config-root <DIR>]\n\
   ghostdesk-host --install-service [--service-name <NAME>] [--config-root <DIR>]\n\
   ghostdesk-host --uninstall-service [--service-name <NAME>]\n\
+  sudo ghostdesk-host --install-service [--relay-url <URL>]    Linux: make the login screen reachable\n\
   ghostdesk-host --setup-vdd [--driver-dir <DIR>]\n\
   ghostdesk-host --uninstall-vdd\n\
   ghostdesk-host --setup-steam-audio\n\

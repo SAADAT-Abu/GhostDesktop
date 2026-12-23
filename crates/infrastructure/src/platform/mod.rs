@@ -27,6 +27,7 @@ pub mod clipboard_privacy;
 pub mod clipboard_suppressor;
 #[cfg(feature = "desktop")]
 pub mod clipboard_worker;
+pub mod linux_login_access;
 #[cfg(feature = "desktop")]
 pub mod linux_power;
 #[cfg(feature = "desktop")]
@@ -156,6 +157,10 @@ pub mod wol;
 
 #[cfg(feature = "desktop")]
 pub use clipboard::*;
+pub use linux_login_access::{
+    LOGIN_SERVICE_PROGRAM, LOGIN_SERVICE_UNIT, LOGIN_SERVICE_UNIT_DIR, LoginAccessControl,
+    LoginAccessState, MIN_LOGIN_PASSWORD_CHARS,
+};
 #[cfg(feature = "desktop")]
 pub use linux_power::{
     AlsaMuteBaseline, DualLayerInhibitStatus, LinuxAudioBackend, LinuxAudioBaseline,

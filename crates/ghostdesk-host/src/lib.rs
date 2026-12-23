@@ -12,6 +12,7 @@ pub(crate) mod host_ext_handlers;
 pub mod host_file_security;
 pub mod host_net_diag;
 pub mod host_prefs;
+pub mod linux_login_service;
 pub mod service_runner;
 pub(crate) mod session_control;
 pub(crate) mod session_control_os;
@@ -23,6 +24,8 @@ pub mod streaming_blake3;
 pub mod supervisor;
 pub mod terminal_ipc;
 pub mod terminal_security;
+#[cfg(not(target_os = "linux"))]
+pub(crate) mod windows_service_mode;
 
 pub use cli::{HostCliOptions, HostRunMode, format_usage, parse_cli_args};
 pub use headless_host::{

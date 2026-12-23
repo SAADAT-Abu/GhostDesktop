@@ -897,6 +897,7 @@ fn host_deps(
     SessionPumpDeps {
         config_root: None,
         is_system_service: false,
+        screen_only: false,
         viewport_fit: None,
         orchestrator: test_orchestrator(),
         file_transfer: Arc::new(FileTransferService::new()),

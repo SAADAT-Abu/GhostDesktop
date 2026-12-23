@@ -18,6 +18,11 @@ pub(crate) const LAN_MIN_MILD_QUEUE_DELAY_MS: f32 = 50.0;
 pub(crate) const LAN_MIN_SEVERE_QUEUE_DELAY_MS: f32 = 100.0;
 pub(crate) const LAN_MIN_INSTANT_SEVERE_QUEUE_DELAY_MS: f32 = 160.0;
 
+/// Below this bitrate cap, 30 sharp frames look better than 60 blurry ones.
+const SMOOTH_MOTION_MIN_KBPS: u32 = 8_000;
+/// Starting bitrate on a direct internet connection; many home upload lines carry little more.
+const DIRECT_WAN_START_KBPS: u32 = 12_000;
+
 /// ABR controller tuning parameters, strictly bounding the bitrate and frame rate ranges,
 /// asymmetric filter coefficients and hysteresis pacing.
 #[derive(Clone, Debug, PartialEq)]
@@ -62,7 +67,7 @@ impl Default for AbrConfig {
             max_fps: 120,
             lan_cap_bitrate_kbps: 500_000,
             wan_cap_bitrate_kbps: 50_000,
-            relay_cap_bitrate_kbps: 4_000,
+            relay_cap_bitrate_kbps: 10_000,
             mild_queue_delay_ms: 35.0,
             severe_queue_delay_ms: 80.0,
             instant_severe_queue_delay_ms: 120.0,
@@ -106,7 +111,7 @@ impl AbrConfig {
     ///
     /// Design: under high bitrate quality tiers (e.g. 4K/gaming tier `min_bitrate_kbps = 8~10
     /// Mbps`), Relay/Connecting
-    /// must still respect the relay's nominal 4 Mbps / 2.5 Mbps caps; the real bitrate floor is
+    /// must still respect the relay's nominal 10 Mbps / 2.5 Mbps caps; the real bitrate floor is
     /// given uniformly by `effective_path_bitrate_bounds`
     /// from the path and RTT, so two methods clamping separately cannot let the floor raise the
     /// cap.
@@ -154,10 +159,11 @@ impl AbrConfig {
                         } else if rtt_ms >= 500 {
                             nominal.min(1_000)
                         } else if rtt_ms >= 250 {
-                            nominal.min(2_000)
-                        } else if rtt_ms >= 150 {
-                            nominal.min(3_000)
+                            nominal.min(4_000)
                         } else {
+                            // Distance alone says nothing about capacity: a private relay on
+                            // another continent has 150-200 ms and plenty of bandwidth. Real
+                            // congestion is caught by queueing delay and loss.
                             nominal
                         }
                     }
@@ -224,7 +230,7 @@ impl AbrConfig {
                     self.max_fps.min(15)
                 } else if rtt_ms >= 500 {
                     self.max_fps.min(20)
-                } else if rtt_ms >= 250 || self.relay_cap_bitrate_kbps < 8_000 {
+                } else if rtt_ms >= 250 || self.path_bitrate_cap(path) < SMOOTH_MOTION_MIN_KBPS {
                     self.max_fps.min(30)
                 } else if rtt_ms >= 150 {
                     self.max_fps.min(45)
@@ -247,7 +253,9 @@ impl AbrConfig {
         let path_cap = cap_kbps as f32;
         let baseline = match path {
             TransportPathKind::DirectLan => self.initial_bitrate_kbps.clamp(12_000, 24_000) as f32,
-            TransportPathKind::DirectWan => self.initial_bitrate_kbps.min(12_000) as f32,
+            TransportPathKind::DirectWan => {
+                self.initial_bitrate_kbps.min(DIRECT_WAN_START_KBPS) as f32
+            }
             TransportPathKind::Relay | TransportPathKind::Connecting => path_cap,
         };
         baseline
@@ -259,10 +267,10 @@ impl AbrConfig {
 /// Computes the host's initial first-frame encoding bitrate (kbps) from the quality tier, initial
 /// connection path and live RTT.
 ///
-/// On Relay / Connecting paths, the initial bitrate converges to the `2_500–3_000 kbps` range
-/// (narrowed further to `2_000 kbps` at high RTT)
-/// and is strictly clamped to the `profile` bounds, so an oversized cross-network first IDR frame
-/// cannot overflow the relay buffer.
+/// Relay / Connecting paths start low (`2_500–4_000 kbps`) and direct internet paths at most at
+/// `DIRECT_WAN_START_KBPS`, so an oversized first IDR frame cannot fill the relay or a home upload
+/// line; the controller raises the bitrate within seconds when the link stays clean. The result is
+/// strictly clamped to the `profile` bounds.
 pub fn initial_bitrate_for_path(
     profile: &StreamProfile,
     path: TransportPathKind,
@@ -272,14 +280,15 @@ pub fn initial_bitrate_for_path(
     let (floor, cap) = config.effective_path_bitrate_bounds(path, rtt_ms);
     let preferred = match path {
         TransportPathKind::Relay => {
-            if rtt_ms >= 150 {
+            if rtt_ms >= 250 {
                 2_500
             } else {
-                3_000
+                4_000
             }
         }
         TransportPathKind::Connecting => 2_500,
-        TransportPathKind::DirectLan | TransportPathKind::DirectWan => config.initial_bitrate_kbps,
+        TransportPathKind::DirectWan => config.initial_bitrate_kbps.min(DIRECT_WAN_START_KBPS),
+        TransportPathKind::DirectLan => config.initial_bitrate_kbps,
     };
     preferred.clamp(floor, cap)
 }

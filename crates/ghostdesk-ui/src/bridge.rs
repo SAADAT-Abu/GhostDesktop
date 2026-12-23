@@ -35,10 +35,10 @@ pub use types::{
     AccountSessionSnapshot, AssistAuthMode, ConsoleLinkDiagOutcome, DriverChoiceOption,
     DriverReadiness, FsDirectoryListing, HardwareCodecMode, HardwareCodecSettingError,
     HardwareCodecSource, HardwareCodecStatusSnapshot, HostServiceStatusSnapshot,
-    IncomingControllerSession, LocalNetProbeSnapshot, LocalNodeStatus, OfferedRemoteFilesSummary,
-    PeripheralDriverSnapshot, PortForwardRuleView, RegistrationMode, ServerProbeResult,
-    SessionLaunchRequest, SystemControlAck, TransferProgressItem, UiExtraPreferences,
-    VirtualAudioDriverSummary, VirtualDisplayDriverSummary,
+    IncomingControllerSession, LocalNetProbeSnapshot, LocalNodeStatus, LoginScreenAccess,
+    OfferedRemoteFilesSummary, PeripheralDriverSnapshot, PortForwardRuleView, RegistrationMode,
+    ServerProbeResult, SessionLaunchRequest, SystemControlAck, TransferProgressItem,
+    UiExtraPreferences, VirtualAudioDriverSummary, VirtualDisplayDriverSummary,
 };
 
 pub trait UiAppBridge: Send + Sync {
@@ -499,6 +499,14 @@ pub trait UiAppBridge: Send + Sync {
                 checked_at_label: None,
             }))
         }
+    }
+    fn login_screen_access(&self) -> LoginScreenAccess {
+        LoginScreenAccess::default()
+    }
+    /// Turns login screen access on or off and returns a message for the user. Waits for
+    /// administrator approval, so never call it on the GUI thread.
+    fn set_login_screen_access(&self, _enabled: bool) -> Result<String, String> {
+        Err("Login screen access is only available on Linux".to_owned())
     }
     fn host_service_status(&self) -> HostServiceStatusSnapshot {
         HostServiceStatusSnapshot::default()

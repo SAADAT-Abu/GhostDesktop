@@ -4,8 +4,10 @@ use ghostdesk_application::ports::storage::AppSettings;
 use ghostdesk_domain::EndpointIdentity;
 use ghostdesk_ui::{
     AssistAuthMode, InMemoryUiBridge, UiAppBridge,
+    bridge::LoginScreenAccess,
     console::{
         NoticeKind,
+        settings_login_screen::describe_login_screen_access,
         settings_view::security_tab::{
             SecurityAuthSectionPresentation, describe_security_auth_section,
             should_apply_unattended_password_result, unattended_password_button_label,
@@ -111,11 +113,11 @@ fn timeout_notice_does_not_duplicate_retry_prompt_and_busy_button_label_tracks_i
 #[test]
 fn describe_security_auth_section_covers_full_policy_and_password_matrix() {
     assert_eq!(
-        unattended_password_placeholder(false),
+        unattended_password_placeholder(false, 6),
         "Please enter an unattended password of at least 6 characters"
     );
     assert_eq!(
-        unattended_password_placeholder(true),
+        unattended_password_placeholder(true, 6),
         "Enter a new password to update (at least 6 characters)"
     );
 
@@ -334,4 +336,33 @@ fn clear_unattended_password_with_operation_clears_secret_and_handles_auth_fallb
         bridge.ui_preferences().assist_auth_mode,
         AssistAuthMode::PinOnly
     );
+}
+
+#[test]
+fn login_screen_access_needs_the_shared_password() {
+    let off = LoginScreenAccess {
+        supported: true,
+        min_password_chars: 10,
+        ..LoginScreenAccess::default()
+    };
+    assert_eq!(off.min_unattended_password_chars(), 6);
+    assert!(!describe_login_screen_access(&off, false, false).can_toggle);
+    assert!(describe_login_screen_access(&off, true, false).can_toggle);
+    assert!(!describe_login_screen_access(&off, true, true).can_toggle);
+
+    let from_terminal = LoginScreenAccess {
+        enabled: true,
+        ..off
+    };
+    assert_eq!(from_terminal.min_unattended_password_chars(), 6);
+    assert!(describe_login_screen_access(&from_terminal, true, false).offer_shared_password);
+    // Turning it off must stay possible without a password.
+    assert!(describe_login_screen_access(&from_terminal, false, false).can_toggle);
+
+    let shared = LoginScreenAccess {
+        ticket: Some("gd1:abc".to_owned()),
+        ..from_terminal
+    };
+    assert_eq!(shared.min_unattended_password_chars(), 10);
+    assert!(!describe_login_screen_access(&shared, true, false).offer_shared_password);
 }

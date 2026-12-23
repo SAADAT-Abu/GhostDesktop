@@ -31,7 +31,14 @@ pub enum LinuxDisplayBackend {
     Wayland,
     /// Native X11 session (using `x11rb` XRandR + XShm + XFixes + XTest).
     X11,
+    /// No desktop session: capture through the kernel (KMS) and input through `/dev/uinput`. Used
+    /// by the system service for the login screen.
+    Kms,
 }
+
+/// Chooses the capture method; only the value [`LINUX_CAPTURE_KMS`] has a meaning.
+pub const LINUX_CAPTURE_ENV_VAR: &str = "GHOSTDESK_LINUX_CAPTURE";
+pub const LINUX_CAPTURE_KMS: &str = "kms";
 
 /// Snapshot of the environment variables needed to detect the Linux display session, passed
 /// explicitly so tests do not race on global environment variables.
@@ -42,6 +49,8 @@ pub struct LinuxSessionEnv {
     pub display: Option<String>,
     pub xdg_current_desktop: Option<String>,
     pub xdg_session_desktop: Option<String>,
+    /// Value of [`LINUX_CAPTURE_ENV_VAR`].
+    pub capture_override: Option<String>,
 }
 
 impl LinuxSessionEnv {
@@ -53,6 +62,7 @@ impl LinuxSessionEnv {
             display: non_empty_env("DISPLAY"),
             xdg_current_desktop: non_empty_env("XDG_CURRENT_DESKTOP"),
             xdg_session_desktop: non_empty_env("XDG_SESSION_DESKTOP"),
+            capture_override: non_empty_env(LINUX_CAPTURE_ENV_VAR),
         }
     }
 }
@@ -65,6 +75,13 @@ impl LinuxSessionEnv {
 /// returns a clear Chinese diagnosis containing the `systemctl --user import-environment` fix
 /// command.
 pub fn detect_linux_display_backend(env: &LinuxSessionEnv) -> Result<LinuxDisplayBackend, String> {
+    // 0. The system service asks for kernel capture explicitly; it never belongs to a session.
+    if trim_non_empty(env.capture_override.as_deref())
+        .is_some_and(|value| value.eq_ignore_ascii_case(LINUX_CAPTURE_KMS))
+    {
+        return Ok(LinuxDisplayBackend::Kms);
+    }
+
     let wayland_display = trim_non_empty(env.wayland_display.as_deref());
     let session_type = trim_non_empty(env.xdg_session_type.as_deref());
     let x11_display = trim_non_empty(env.display.as_deref());

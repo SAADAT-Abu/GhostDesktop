@@ -347,6 +347,28 @@ pub struct HostServiceStatusSnapshot {
     pub synced_config_revision: u64,
 }
 
+/// Access to this computer before anybody has signed in, through a system service.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct LoginScreenAccess {
+    pub supported: bool,
+    pub enabled: bool,
+    /// Known when this app set the service up; then it uses the unattended password.
+    pub ticket: Option<String>,
+    pub min_password_chars: usize,
+}
+
+impl LoginScreenAccess {
+    /// Shortest unattended password allowed while this state lasts.
+    pub fn min_unattended_password_chars(&self) -> usize {
+        const MIN_UNATTENDED_PASSWORD_CHARS: usize = 6;
+        if self.enabled && self.ticket.is_some() {
+            self.min_password_chars.max(MIN_UNATTENDED_PASSWORD_CHARS)
+        } else {
+            MIN_UNATTENDED_PASSWORD_CHARS
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct LocalNetProbeSnapshot {
     pub env: PeerNetEnvSnapshot,

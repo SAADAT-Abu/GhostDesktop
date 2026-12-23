@@ -18,6 +18,7 @@ use std::{
     fs::OpenOptions,
     io::Write,
     process::{Command, Stdio},
+    time::{Duration, Instant},
 };
 
 use evdev::{
@@ -50,6 +51,30 @@ pub fn is_uinput_accessible() -> bool {
         .write(true)
         .open("/dev/uinput")
         .is_ok()
+}
+
+/// Moves a temporary virtual mouse back and forth until `is_awake` reports success, which switches
+/// on a screen that was turned off to save power. Returns whether it woke up before the timeout.
+pub fn wake_screen(
+    timeout: Duration,
+    mut is_awake: impl FnMut() -> bool,
+) -> Result<bool, AppError> {
+    let mut mouse = build_virtual_relative_mouse()?;
+    let deadline = Instant::now() + timeout;
+    let mut step = 1;
+    // The desktop needs a moment to notice the new device, so the movement is repeated.
+    while Instant::now() < deadline {
+        let event = InputEvent::new(EventType::RELATIVE.0, RelativeAxisCode::REL_X.0, step);
+        mouse
+            .emit(&[event])
+            .map_err(|err| AppError::Media(format!("Could not wake the screen: {err}")))?;
+        step = -step;
+        std::thread::sleep(Duration::from_millis(100));
+        if is_awake() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Prompt-free keyboard/mouse input injector based on Linux `/dev/uinput` kernel virtual devices.

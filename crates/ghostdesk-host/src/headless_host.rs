@@ -235,11 +235,11 @@ impl HeadlessHostRuntime {
                 )));
             }
         }
-        let clipboard: Option<Arc<SystemClipboardPort>> = Some(
+        let clipboard: Option<Arc<SystemClipboardPort>> = (!config.screen_only).then(|| {
             config
                 .clipboard
-                .unwrap_or_else(|| Arc::new(SystemClipboardPort::system())),
-        );
+                .unwrap_or_else(|| Arc::new(SystemClipboardPort::system()))
+        });
         let is_system_service = config.follow_input_desktop || detect_is_system_service_process();
         let owner_kind = if is_system_service {
             OwnerKind::HostService
@@ -502,6 +502,7 @@ impl HeadlessHostRuntime {
         let pump_deps = SessionPumpDeps {
             config_root: Some(config.layout.root().to_path_buf()),
             is_system_service,
+            screen_only: config.screen_only,
             viewport_fit,
             orchestrator: Arc::clone(&orchestrator),
             file_transfer,

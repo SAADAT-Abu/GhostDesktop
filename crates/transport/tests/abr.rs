@@ -377,26 +377,26 @@ fn stats_window_loss_handles_small_samples_and_idle_decay() {
     assert_eq!(loss, 0.0);
 }
 
-/// Verifies that the default Relay bitrate cap converges to 4 Mbps, that a steady high absolute RTT
-/// (260ms) actively slows down to <= 2 Mbps & <= 30 fps,
+/// Verifies that the default Relay bitrate cap is 10 Mbps regardless of ordinary distance, that a
+/// steady high absolute RTT (260ms) actively slows down to <= 4 Mbps & <= 30 fps,
 /// and that `initial_bitrate_for_path` converges to a low initial bitrate on Relay/Connecting paths
 /// to avoid first frame congestion.
 #[test]
 fn relay_default_cap_high_rtt_throttling_and_initial_bitrate_for_path() {
     let default_cfg = AbrConfig::default();
-    assert_eq!(default_cfg.relay_cap_bitrate_kbps, 4_000);
+    assert_eq!(default_cfg.relay_cap_bitrate_kbps, 10_000);
     assert!(default_cfg.path_bitrate_cap(TransportPathKind::Connecting) <= 2_500);
     assert_eq!(
         default_cfg.effective_path_bitrate_cap(TransportPathKind::Relay, 260),
-        2_000
+        4_000
     );
     assert_eq!(
         default_cfg.effective_path_bitrate_cap(TransportPathKind::Relay, 180),
-        3_000
+        10_000
     );
     assert_eq!(
         default_cfg.effective_path_bitrate_cap(TransportPathKind::Relay, 80),
-        4_000
+        10_000
     );
     assert_eq!(
         default_cfg.effective_path_bitrate_cap(TransportPathKind::DirectWan, 260),
@@ -404,14 +404,14 @@ fn relay_default_cap_high_rtt_throttling_and_initial_bitrate_for_path() {
     );
 
     // Steady 260ms high RTT Relay (zero loss and queue_delay == 0): the bitrate must never be
-    // raised blindly and must converge to <= 2000 kbps & <= 30 fps.
+    // raised blindly and must converge to <= 4000 kbps & <= 30 fps.
     let mut abr = AbrController::new(AbrConfig::default());
     let mut now = Instant::now();
     for _ in 0..10 {
         let decision = abr.observe(&sample(TransportPathKind::Relay, 260, 0.0, 0, now));
         assert!(
-            decision.recommended_bitrate_kbps <= 2_000,
-            "steady-state high-latency 260ms Relay bitrate should be <= 2000 kbps, got={}",
+            decision.recommended_bitrate_kbps <= 4_000,
+            "steady-state high-latency 260ms Relay bitrate should be <= 4000 kbps, got={}",
             decision.recommended_bitrate_kbps
         );
         assert!(
@@ -422,30 +422,32 @@ fn relay_default_cap_high_rtt_throttling_and_initial_bitrate_for_path() {
         now += Duration::from_millis(300);
     }
 
-    // 180ms moderately high RTT Relay: under the default 4 Mbps cap it prefers locking <= 30 fps to
-    // protect per-frame clarity, with bitrate <= 3000 kbps.
+    // 180ms relay (e.g. a private one far away): between smooth and sharp at 45 fps.
     let mut abr_mid = AbrController::new(AbrConfig::default());
     let mid_decision = abr_mid.observe(&sample(TransportPathKind::Relay, 180, 0.0, 0, now));
-    assert!(mid_decision.recommended_bitrate_kbps <= 3_000);
-    assert!(mid_decision.recommended_fps <= 30);
+    assert!(mid_decision.recommended_bitrate_kbps <= 10_000);
+    assert_eq!(mid_decision.recommended_fps, 45);
 
-    // 56ms low-latency domestic relay (default 4 Mbps cap): actively locks 30 fps to double the
-    // per-frame quality budget, avoiding the blur of diluting it at 60fps.
+    // A nearby relay has the budget for full smoothness.
     let mut abr_cn_relay = AbrController::new(AbrConfig::default());
     let cn_decision = abr_cn_relay.observe(&sample(TransportPathKind::Relay, 56, 0.0, 0, now));
-    assert_eq!(cn_decision.recommended_fps, 30);
+    assert_eq!(cn_decision.recommended_fps, 60);
 
     // Verifies `initial_bitrate_for_path` for Relay / Connecting / DirectLan and profile bound
     // clamping.
     let balanced = StreamProfile::balanced();
     let relay_low_rtt = initial_bitrate_for_path(&balanced, TransportPathKind::Relay, 80);
-    assert!((2_500..=3_000).contains(&relay_low_rtt));
+    assert_eq!(relay_low_rtt, 4_000);
+    let far_private_relay = initial_bitrate_for_path(&balanced, TransportPathKind::Relay, 180);
+    assert_eq!(far_private_relay, 4_000);
     let relay_high_rtt = initial_bitrate_for_path(&balanced, TransportPathKind::Relay, 260);
-    assert!(relay_high_rtt <= 2_000);
+    assert_eq!(relay_high_rtt, 2_500);
     let connecting_init = initial_bitrate_for_path(&balanced, TransportPathKind::Connecting, 0);
     assert_eq!(connecting_init, 2_500);
     let lan_init = initial_bitrate_for_path(&balanced, TransportPathKind::DirectLan, 3);
     assert!(lan_init > relay_low_rtt);
+    let wan_init = initial_bitrate_for_path(&balanced, TransportPathKind::DirectWan, 40);
+    assert_eq!(wan_init, 12_000);
 }
 
 /// Verifies that when a slow overseas Relay shows extreme high latency (e.g. 4165ms), ABR can break
@@ -554,9 +556,8 @@ fn all_profiles_respect_relay_and_connecting_bounds_at_rtt_boundaries() {
                     cfg.max_bitrate_kbps
                 );
                 let expected_cap = match (path, rtt) {
-                    (TransportPathKind::Relay, 0..=149) => 4_000,
-                    (TransportPathKind::Relay, 150..=249) => 3_000,
-                    (TransportPathKind::Relay, 250..=499) => 2_000,
+                    (TransportPathKind::Relay, 0..=249) => 10_000,
+                    (TransportPathKind::Relay, 250..=499) => 4_000,
                     (TransportPathKind::Relay, 500..=999) => 1_000,
                     (TransportPathKind::Relay, _) => 500,
                     (TransportPathKind::Connecting, 0..=249) => 2_500,
@@ -772,7 +773,7 @@ fn reconfigure_for_path_on_direct_media_path_keeps_direct_bounds() {
 }
 
 /// When RTT worsens from 100ms to 1200ms during Relay still-frame IdleHold, FPS must drop
-/// immediately from 30 to the path cap of 15.
+/// immediately from 60 to the path cap of 15.
 #[test]
 fn idle_hold_relay_rtt_increase_clamps_fps_to_path_ceiling() {
     let profile = StreamProfile::balanced();
@@ -787,7 +788,7 @@ fn idle_hold_relay_rtt_increase_clamps_fps_to_path_ceiling() {
         AbrLinkActivity::idle_or_keepalive(100.0, 0, 1),
     );
     assert_eq!(initial.reason, AbrAdjustmentReason::IdleHold);
-    assert_eq!(initial.recommended_fps, 30);
+    assert_eq!(initial.recommended_fps, 60);
     assert!(abr.is_in_idle_hold());
 
     let degraded = abr.observe_with_activity(

@@ -50,6 +50,7 @@ fn detects_wayland_before_x11_to_prevent_xwayland_misrouting() {
         display: Some(":0".to_owned()),
         xdg_current_desktop: Some("KDE".to_owned()),
         xdg_session_desktop: Some("KDE".to_owned()),
+        capture_override: None,
     };
     assert_eq!(
         detect_linux_display_backend(&xwayland_env),
@@ -88,6 +89,30 @@ fn detects_x11_when_only_x11_env_present() {
     assert_eq!(
         detect_linux_display_backend(&session_type_x11),
         Ok(LinuxDisplayBackend::X11)
+    );
+}
+
+#[test]
+fn kernel_capture_is_used_only_when_asked_for() {
+    let desktop = LinuxSessionEnv {
+        wayland_display: Some("wayland-0".to_owned()),
+        ..Default::default()
+    };
+    let service = LinuxSessionEnv {
+        capture_override: Some(" KMS ".to_owned()),
+        ..desktop.clone()
+    };
+    assert_eq!(
+        detect_linux_display_backend(&service),
+        Ok(LinuxDisplayBackend::Kms)
+    );
+    let unknown = LinuxSessionEnv {
+        capture_override: Some("other".to_owned()),
+        ..desktop
+    };
+    assert_eq!(
+        detect_linux_display_backend(&unknown),
+        Ok(LinuxDisplayBackend::Wayland)
     );
 }
 

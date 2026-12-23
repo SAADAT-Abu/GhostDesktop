@@ -115,8 +115,9 @@ impl HeadlessHostRuntime {
                 }
                 let mut caps = self.orchestrator.platform_capabilities();
                 caps.supports_system_audio = sys_audio;
-                caps.supports_mic_passthrough = mic_ok;
-                caps.supports_voice_intercom = intercom_ok;
+                let sound_allowed = !effective_deps.screen_only;
+                caps.supports_mic_passthrough = sound_allowed && mic_ok;
+                caps.supports_voice_intercom = sound_allowed && intercom_ok;
                 self.orchestrator.set_platform_capabilities(caps);
             }
         }

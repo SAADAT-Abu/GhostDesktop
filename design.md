@@ -108,7 +108,7 @@ Key behaviors and constraints:
 - **6-Tab Auto-Save Settings (`General` | `Security` | `Keyboard` | `Network` | `Drivers` | `About`)**:
   - Changes auto-save immediately with a stable status indicator (no layout shift).
   - `General`: device name, theme (`Light` / `Dark` / `System`), reduce motion, launch at login, prevent sleep, clipboard invite auto-detect, host service toggle, and hardware codec diagnostics.
-  - `Security`: same-account access, allow external access, verification mode (Temporary PIN / Unattended password / Both), encrypted Vault unattended password setup, PIN rotation interval, and file transfer permissions during assist.
+  - `Security`: same-account access, allow external access, verification mode (Temporary PIN / Unattended password / Both), encrypted Vault unattended password setup, login screen access on Linux (same password, own ticket), PIN rotation interval, and file transfer permissions during assist.
   - `Keyboard`: shortcut reference (with `Reset defaults`) and macOS remote modifier remapping.
   - `Network`: self-hosted server URL + live connectivity probe, Iroh relay policy (`Default N0` / `Custom relay` / `LAN direct only`), custom relay URL, and LAN mDNS discovery toggle.
   - `Drivers` (Windows): virtual display driver and virtual microphone driver cards with native `Select` pickers, one-click MttVDD / Steam WHQL setup, and official HTTPS download links.

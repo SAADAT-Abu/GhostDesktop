@@ -85,6 +85,7 @@ pub fn default_platform_capture_backend_label() -> &'static str {
     {
         match ghostdesk_media::capture::linux_session::detect_current_linux_display_backend() {
             Ok(ghostdesk_media::capture::linux_session::LinuxDisplayBackend::Wayland) => "PipeWire",
+            Ok(ghostdesk_media::capture::linux_session::LinuxDisplayBackend::Kms) => "KMS",
             _ => "X11",
         }
     }

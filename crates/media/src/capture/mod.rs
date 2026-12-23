@@ -7,6 +7,8 @@ pub mod cursor;
 pub mod display_identity;
 pub mod hdr_policy;
 #[cfg(target_os = "linux")]
+pub mod linux_kms;
+#[cfg(target_os = "linux")]
 pub mod linux_pipewire_dl;
 pub mod linux_session;
 #[cfg(target_os = "linux")]
@@ -307,6 +309,7 @@ pub enum CaptureBackendKind {
     MacScreenCaptureKit,
     LinuxWaylandPipeWire,
     LinuxX11Shm,
+    LinuxKms,
     Stub,
 }
 
@@ -320,6 +323,7 @@ impl CaptureBackendKind {
             Self::MacScreenCaptureKit => "SCK",
             Self::LinuxWaylandPipeWire => "PipeWire",
             Self::LinuxX11Shm => "X11",
+            Self::LinuxKms => "KMS",
             Self::Stub => "Stub",
         }
     }
@@ -420,6 +424,7 @@ impl CaptureFactory {
                     Ok(Vec::new())
                 }
                 Ok(linux_session::LinuxDisplayBackend::X11) => linux_x11::enumerate_x11_displays(),
+                Ok(linux_session::LinuxDisplayBackend::Kms) => linux_kms::enumerate_kms_displays(),
                 Err(diag) => Err(AppError::Media(diag)),
             }
         }
@@ -515,6 +520,10 @@ impl CaptureFactory {
                     let capturer = linux_x11::X11ScreenCapturer::new(display_id, pool)?;
                     Ok((CaptureBackendKind::LinuxX11Shm, Box::new(capturer)))
                 }
+                linux_session::LinuxDisplayBackend::Kms => {
+                    let capturer = linux_kms::KmsScreenCapturer::new(display_id, pool)?;
+                    Ok((CaptureBackendKind::LinuxKms, Box::new(capturer)))
+                }
             }
         }
         #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
@@ -609,6 +618,18 @@ impl CaptureFactory {
                         Box::new(crate::input::linux_xtest::X11XTestInjector::new(displays)?);
                     Ok(HostCaptureAndInput {
                         backend: CaptureBackendKind::LinuxX11Shm,
+                        capturer: Box::new(capturer),
+                        injector,
+                    })
+                }
+                linux_session::LinuxDisplayBackend::Kms => {
+                    let capturer = linux_kms::KmsScreenCapturer::new(display_id, pool)?;
+                    let displays = capturer.displays()?;
+                    let injector = Box::new(crate::input::linux_uinput::LinuxUinputInjector::new(
+                        displays,
+                    )?);
+                    Ok(HostCaptureAndInput {
+                        backend: CaptureBackendKind::LinuxKms,
                         capturer: Box::new(capturer),
                         injector,
                     })

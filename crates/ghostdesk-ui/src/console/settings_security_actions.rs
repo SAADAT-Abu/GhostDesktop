@@ -58,6 +58,7 @@ pub(crate) fn finish_unattended_password_operation(
     view.unattended_password_pending = None;
     let prev_auth_mode = view.ui_prefs.assist_auth_mode;
     let (mut kind, mut text) = unattended_password_result_notice(cleared, &result);
+    view.login_screen_access = view.bridge.login_screen_access();
     if result.is_ok() {
         view.ui_prefs = view.bridge.ui_preferences();
         view.unattended_password_configured = view.bridge.unattended_password_configured();
@@ -105,18 +106,19 @@ impl MainConsoleView {
         }
         let pwd = self.unattended_password_input.read(cx).value().to_string();
         let trimmed = pwd.trim();
+        let min_chars = self.min_unattended_password_chars();
         if trimmed.is_empty() {
             self.show_notice(
                 NoticeKind::Info,
-                "Please enter an unattended password of at least 6 characters",
+                format!("Please enter an unattended password of at least {min_chars} characters"),
                 cx,
             );
             return;
         }
-        if trimmed.chars().count() < 6 {
+        if trimmed.chars().count() < min_chars {
             self.show_notice(
                 NoticeKind::Error,
-                "The unattended password must be at least 6 characters",
+                format!("The unattended password must be at least {min_chars} characters"),
                 cx,
             );
             return;

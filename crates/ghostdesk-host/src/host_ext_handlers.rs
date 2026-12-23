@@ -419,6 +419,7 @@ impl WebRtcSessionSlot {
                             terminal_backend: host_deps.terminal_backend.clone(),
                             granted_mode,
                             allow_file_transfer: host_deps.allow_file_transfer,
+                            screen_only: host_deps.screen_only,
                             cancel: cancel_in.child_token(),
                         };
                         tokio::spawn(async move {

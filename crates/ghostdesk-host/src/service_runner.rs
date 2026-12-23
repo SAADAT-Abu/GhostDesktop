@@ -8,14 +8,12 @@ use ghostdesk_application::{
 };
 use ghostdesk_infrastructure::{
     DataDirLayout, EncryptedSecretVault, InfraError, LocalSealedKeyFileProvider,
-    ServiceDispatchHooks, SystemVirtualDisplayPort, WindowsServiceConfig,
-    WindowsSessionSupervisorBackend, create_audio_endpoint_port, create_persistent_terminal_port,
-    ensure_service_data_dir_acl, find_bundled_vdd_dir, install_or_update_windows_service,
-    run_windows_service_dispatcher, setup_bundled_vdd_driver, setup_steam_virtual_audio,
-    uninstall_managed_vdd_driver, uninstall_windows_service, virtual_display_state_path,
+    SystemVirtualDisplayPort, create_audio_endpoint_port, create_persistent_terminal_port,
+    find_bundled_vdd_dir, setup_bundled_vdd_driver, setup_steam_virtual_audio,
+    uninstall_managed_vdd_driver, virtual_display_state_path,
 };
 use tokio_util::sync::CancellationToken;
-use tracing::{error, info, warn};
+use tracing::{info, warn};
 
 use crate::{
     cli::{HostCliOptions, HostRunMode, format_usage},
@@ -27,14 +25,11 @@ use crate::{
         HeadlessHostConfig, HeadlessHostRuntime, UNATTENDED_CHALLENGE_SECRET_VAULT_KEY,
     },
     host_prefs::HostRuntimePrefs,
-    supervisor::{Session0Supervisor, SupervisorConfig},
     terminal_ipc::{RemoteTerminalBackend, run_terminal_helper_pipe_server},
-    terminal_security::{
-        TerminalHelperSpawner, WindowsTerminalHelperSpawner, ensure_current_process_non_system_user,
-    },
+    terminal_security::ensure_current_process_non_system_user,
 };
 
-const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(6);
+pub(crate) const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(6);
 
 pub struct VirtualDisplayRestoreGuard {
     virtual_display: Arc<dyn VirtualDisplayPort>,
@@ -77,30 +72,16 @@ pub fn execute_cli(options: HostCliOptions) -> Result<(), AppError> {
             println!("{}", format_usage());
             Ok(())
         }
+        #[cfg(target_os = "linux")]
         HostRunMode::InstallService => {
-            let mut config = WindowsServiceConfig::for_current_exe(&options.service_name)?;
-            let resolved_root = match options.config_root {
-                Some(root) => root,
-                None if cfg!(windows) => DataDirLayout::resolve_windows_service_default()?
-                    .root()
-                    .to_path_buf(),
-                None => DataDirLayout::resolve_default()?.root().to_path_buf(),
-            };
-            config.config_root = Some(resolved_root);
-            install_or_update_windows_service(&config)?;
-            info!(
-                service = %config.service_name,
-                config_root = ?config.config_root,
-                "The Windows host service was installed and started"
-            );
-            Ok(())
+            crate::linux_login_service::install(&build_tokio_runtime()?, options.relay_url)
         }
-        HostRunMode::UninstallService => {
-            uninstall_windows_service(&options.service_name)?;
-            cleanup_service_state_on_uninstall(&options);
-            info!(service = %options.service_name, "The Windows host service was uninstalled");
-            Ok(())
-        }
+        #[cfg(not(target_os = "linux"))]
+        HostRunMode::InstallService => crate::windows_service_mode::install(options),
+        #[cfg(target_os = "linux")]
+        HostRunMode::UninstallService => crate::linux_login_service::uninstall(),
+        #[cfg(not(target_os = "linux"))]
+        HostRunMode::UninstallService => crate::windows_service_mode::uninstall(&options),
         HostRunMode::SetupVdd { driver_dir } => {
             let resolved_dir = match driver_dir {
                 Some(dir) => dir,
@@ -138,7 +119,10 @@ pub fn execute_cli(options: HostCliOptions) -> Result<(), AppError> {
             pipe_name,
             user_sid,
         } => run_terminal_helper_until_signal(&options, session_id, &pipe_name, &user_sid),
-        HostRunMode::RunService => run_windows_service_mode(options),
+        #[cfg(target_os = "linux")]
+        HostRunMode::RunService => crate::linux_login_service::run(options),
+        #[cfg(not(target_os = "linux"))]
+        HostRunMode::RunService => crate::windows_service_mode::run(options),
     }
 }
 
@@ -179,31 +163,6 @@ pub async fn cleanup_service_state_for_layout(layout: &DataDirLayout) {
             "Failed to clear the Vault cloud account session while uninstalling the service: {err}"
         );
     }
-}
-
-fn cleanup_service_state_on_uninstall(options: &HostCliOptions) {
-    let layout = match resolve_layout(options) {
-        Ok(layout) => layout,
-        Err(err) => {
-            warn!(
-                "Failed to resolve the service directory while uninstalling the service; skipping state cleanup: {err}"
-            );
-            return;
-        }
-    };
-    let rt = match tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    {
-        Ok(rt) => rt,
-        Err(err) => {
-            warn!(
-                "Failed to initialize the async runtime to clean up state while uninstalling the service: {err}"
-            );
-            return;
-        }
-    };
-    rt.block_on(cleanup_service_state_for_layout(&layout));
 }
 
 pub fn resolve_layout(options: &HostCliOptions) -> Result<DataDirLayout, AppError> {
@@ -373,99 +332,7 @@ fn run_headless_until_signal(
     })
 }
 
-fn run_windows_service_mode(options: HostCliOptions) -> Result<(), AppError> {
-    let layout = resolve_layout(&options)?;
-    if !options.loopback_only {
-        let _ = ensure_service_data_dir_acl(layout.root());
-    }
-    let exe_path = std::env::current_exe().map_err(|err| {
-        AppError::from(InfraError::storage_io(
-            "Get the service executable path",
-            err,
-        ))
-    })?;
-    let mut base_worker_args = vec![
-        "--config-root".to_owned(),
-        layout.root().to_string_lossy().into_owned(),
-    ];
-    if options.loopback_only {
-        base_worker_args.push("--loopback-only".to_owned());
-    }
-    if options.disable_hw_codec {
-        base_worker_args.push("--disable-hw-codec".to_owned());
-    }
-
-    let backend = Arc::new(WindowsSessionSupervisorBackend::new(
-        exe_path.clone(),
-        base_worker_args,
-    ));
-    let vdisp_state_path = virtual_display_state_path(layout.root());
-    let sys_vdisp = Arc::new(SystemVirtualDisplayPort::with_state_file(vdisp_state_path));
-    if !options.loopback_only
-        && let Err(err) = sys_vdisp.startup_self_heal()
-    {
-        warn!(
-            "The headless host failed to restore the previous virtual display state in the startup self-check: {err}"
-        );
-    }
-    let virtual_display: Arc<dyn VirtualDisplayPort> =
-        Arc::clone(&sys_vdisp) as Arc<dyn VirtualDisplayPort>;
-    let audio_endpoint = create_audio_endpoint_port(layout.root());
-    let _ = audio_endpoint.recover_stale_endpoint_on_startup();
-    let helper_spawner: Arc<dyn TerminalHelperSpawner> = Arc::new(
-        WindowsTerminalHelperSpawner::new(exe_path, layout.root().to_path_buf()),
-    );
-
-    let supervisor = Arc::new(
-        Session0Supervisor::new(
-            backend,
-            Arc::clone(&virtual_display),
-            SupervisorConfig::default(),
-        )
-        .with_audio_endpoint(Arc::clone(&audio_endpoint))
-        .with_terminal_helper(helper_spawner, layout.root().to_path_buf()),
-    );
-
-    let stop_cancel = CancellationToken::new();
-    let stop_trigger = stop_cancel.clone();
-    let wake_handle = supervisor.wake_handle();
-    let supervisor_for_body = Arc::clone(&supervisor);
-    let vdisp_for_body = Arc::clone(&virtual_display);
-    let audio_for_body = Arc::clone(&audio_endpoint);
-
-    let hooks = ServiceDispatchHooks {
-        on_stop: Arc::new(move || {
-            stop_trigger.cancel();
-        }),
-        on_session_change: Arc::new(move |event_type| {
-            info!(
-                event_type,
-                "SCM reported a console session change; waking the Session 0 supervisor immediately"
-            );
-            wake_handle.notify_one();
-        }),
-        run_body: Box::new(move || {
-            let _restore_guard =
-                VirtualDisplayRestoreGuard::new(vdisp_for_body).with_audio_endpoint(audio_for_body);
-            let rt = build_tokio_runtime().map_err(|err| InfraError::InvalidInput {
-                field: "tokio_runtime",
-                reason: err.to_string(),
-            })?;
-            rt.block_on(async move { supervisor_for_body.run(stop_cancel).await })
-                .map_err(|err| InfraError::InvalidInput {
-                    field: "session0_supervisor",
-                    reason: err.to_string(),
-                })
-        }),
-    };
-
-    run_windows_service_dispatcher(&options.service_name, hooks).map_err(|err| {
-        error!("The Windows SCM service failed: {err}");
-        AppError::from(err)
-    })
-}
-
-fn build_tokio_runtime() -> Result<tokio::runtime::Runtime, AppError> {
+pub(crate) fn build_tokio_runtime() -> Result<tokio::runtime::Runtime, AppError> {
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .thread_name("ghostdesk-host")
@@ -473,7 +340,7 @@ fn build_tokio_runtime() -> Result<tokio::runtime::Runtime, AppError> {
         .map_err(|err| AppError::Internal(format!("Failed to initialize the Tokio runtime: {err}")))
 }
 
-async fn wait_for_shutdown_signal() {
+pub(crate) async fn wait_for_shutdown_signal() {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};

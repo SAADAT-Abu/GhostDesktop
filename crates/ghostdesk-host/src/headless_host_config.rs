@@ -133,6 +133,8 @@ pub struct HeadlessHostConfig {
     pub enable_audio_capture: bool,
     pub allow_file_transfer: bool,
     pub follow_input_desktop: bool,
+    /// Offers only the screen and input: no files, terminal, port forwarding or clipboard.
+    pub screen_only: bool,
     pub assist_auth_mode: Option<AssistAuthMode>,
     pub platform_capabilities_override: Option<HostPlatformCapabilities>,
     pub displays_override: Option<Vec<DisplayInfo>>,
@@ -161,6 +163,7 @@ impl HeadlessHostConfig {
             enable_audio_capture: true,
             allow_file_transfer: true,
             follow_input_desktop: false,
+            screen_only: false,
             assist_auth_mode: None,
             platform_capabilities_override: None,
             displays_override: None,

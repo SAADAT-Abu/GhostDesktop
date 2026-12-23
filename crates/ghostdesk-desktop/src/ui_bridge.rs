@@ -10,6 +10,8 @@ mod drivers;
 mod files_ports;
 #[path = "ui_bridge_incoming.rs"]
 mod incoming;
+#[path = "ui_bridge_login_screen.rs"]
+mod login_screen;
 #[path = "ui_bridge_ports.rs"]
 mod ports;
 #[path = "ui_bridge_service.rs"]
@@ -559,6 +561,12 @@ impl UiAppBridge for DesktopUiBridge {
     }
     fn open_external_driver_url(&self, url: &str) -> Result<(), String> {
         self.open_external_driver_url_impl(url)
+    }
+    fn login_screen_access(&self) -> ghostdesk_ui::bridge::LoginScreenAccess {
+        self.login_screen_access_impl()
+    }
+    fn set_login_screen_access(&self, enabled: bool) -> Result<String, String> {
+        self.set_login_screen_access_impl(enabled)
     }
     fn host_service_status(&self) -> HostServiceStatusSnapshot {
         self.host_service_status_impl()

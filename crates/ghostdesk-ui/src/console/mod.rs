@@ -62,6 +62,7 @@ mod settings_drivers_actions;
 mod settings_drivers_view;
 pub mod settings_host_service;
 pub mod settings_hw_codec;
+pub mod settings_login_screen;
 mod settings_tabs;
 mod settings_update;
 pub mod settings_view;
@@ -147,6 +148,8 @@ pub struct MainConsoleView {
     pub(crate) update_panel: update_panel::UpdatePanelUiState,
     pub(crate) host_service_status: crate::bridge::HostServiceStatusSnapshot,
     pub(crate) host_service_busy: Option<settings_host_service::HostServiceActionKind>,
+    pub(crate) login_screen_access: crate::bridge::LoginScreenAccess,
+    pub(crate) login_screen_busy: bool,
     pub(crate) hardware_codec_status: crate::bridge::HardwareCodecStatusSnapshot,
     pub(crate) hardware_codec_busy: Option<settings_hw_codec::HardwareCodecBusyKind>,
     pub(crate) last_hardware_codec_fault_notice_key:
@@ -262,6 +265,7 @@ impl MainConsoleView {
         let account_snapshot = bridge.account_snapshot();
         let update_status = bridge.update_status();
         let host_service_status = bridge.host_service_status();
+        let login_screen_access = bridge.login_screen_access();
         let hardware_codec_status = bridge.hardware_codec_status();
         let initial_fault =
             settings_hw_codec::take_new_hardware_codec_fault_notice(&hardware_codec_status, None);
@@ -390,6 +394,7 @@ impl MainConsoleView {
                 .placeholder(
                     settings_view::security_tab::unattended_password_placeholder(
                         unattended_password_configured,
+                        login_screen_access.min_unattended_password_chars(),
                     ),
                 )
                 .masked(true)
@@ -533,6 +538,8 @@ impl MainConsoleView {
             update_panel,
             host_service_status,
             host_service_busy: None,
+            login_screen_access,
+            login_screen_busy: false,
             hardware_codec_status,
             hardware_codec_busy: None,
             last_hardware_codec_fault_notice_key,
@@ -638,6 +645,7 @@ impl MainConsoleView {
     pub(crate) fn sync_security_tab_snapshot(&mut self) {
         self.ui_prefs = self.bridge.ui_preferences();
         self.unattended_password_configured = self.bridge.unattended_password_configured();
+        self.login_screen_access = self.bridge.login_screen_access();
         self.unattended_placeholder_dirty = true;
     }
 }

@@ -480,12 +480,12 @@ fn in_flight_budget_scales_with_path_and_rtt() {
     assert!(lan_streams >= wan_streams && wan_streams >= fast_relay_s);
     // The Relay byte watermark is computed coupled to the 80ms rate window of the default path
     // bitrate cap, fully removing the old fixed 192~384 KiB buffer:
-    // 56ms -> 4000 kbps -> 500000 B/s * 80ms = 40000 B
-    // 220ms -> 3000 kbps -> 375000 B/s * 80ms = 30000 B
-    // 450ms -> 2000 kbps -> 250000 B/s * 80ms = 20000 B
-    assert_eq!((fast_relay_s, fast_relay_b), (4, 40_000));
-    assert_eq!((mid_relay_s, mid_relay_b), (3, 30_000));
-    assert_eq!((slow_relay_s, slow_relay_b), (2, 20_000));
+    // 56ms -> 10000 kbps -> 1250000 B/s * 80ms = 100000 B
+    // 220ms -> 10000 kbps -> 1250000 B/s * 80ms = 100000 B
+    // 450ms -> 4000 kbps -> 500000 B/s * 80ms = 40000 B
+    assert_eq!((fast_relay_s, fast_relay_b), (4, 100_000));
+    assert_eq!((mid_relay_s, mid_relay_b), (3, 100_000));
+    assert_eq!((slow_relay_s, slow_relay_b), (2, 40_000));
     assert!(lan_bytes > wan_bytes && wan_bytes > fast_relay_b);
 }
 

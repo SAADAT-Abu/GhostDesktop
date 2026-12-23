@@ -22,6 +22,7 @@ use crate::{
     console::{
         MainConsoleView, NoticeKind, PendingUnattendedPasswordOp,
         modals::ConsoleModal,
+        settings_login_screen::render_login_screen_row,
         settings_tabs::{
             SettingStatusTone, choice_button_with_disabled, setting_row, setting_row_with_desc,
             setting_status_indicator,
@@ -107,11 +108,11 @@ pub const fn unattended_password_button_label(
     }
 }
 
-pub const fn unattended_password_placeholder(configured: bool) -> &'static str {
+pub fn unattended_password_placeholder(configured: bool, min_chars: usize) -> String {
     if configured {
-        "Enter a new password to update (at least 6 characters)"
+        format!("Enter a new password to update (at least {min_chars} characters)")
     } else {
-        "Please enter an unattended password of at least 6 characters"
+        format!("Please enter an unattended password of at least {min_chars} characters")
     }
 }
 
@@ -120,14 +121,17 @@ pub(crate) fn sync_unattended_password_placeholder(
     window: &mut Window,
     cx: &mut Context<MainConsoleView>,
 ) {
-    let expected = unattended_password_placeholder(view.unattended_password_configured);
+    let expected = unattended_password_placeholder(
+        view.unattended_password_configured,
+        view.min_unattended_password_chars(),
+    );
     if view
         .unattended_password_input
         .read(cx)
         .presentation()
         .placeholder()
         .as_ref()
-        != expected
+        != expected.as_str()
     {
         view.unattended_password_input.update(cx, |state, cx| {
             state.set_placeholder(expected, window, cx);
@@ -252,8 +256,9 @@ fn render_unattended_password_section(
         .trim()
         .chars()
         .count();
+    let min_chars = view.min_unattended_password_chars();
     let input_empty = trimmed_len == 0;
-    let too_short = !input_empty && trimmed_len < 6;
+    let too_short = !input_empty && trimmed_len < min_chars;
     let status_tone = if view.unattended_password_configured {
         SettingStatusTone::Success
     } else if presentation.password_status_is_warning {
@@ -326,7 +331,9 @@ fn render_unattended_password_section(
                         div()
                             .text_size(theme.text_xs)
                             .text_color(theme.muted)
-                            .child("The password must be at least 6 characters"),
+                            .child(format!(
+                                "The password must be at least {min_chars} characters"
+                            )),
                     )
                 }),
         )
@@ -439,6 +446,9 @@ pub(super) fn render_security_tab(
             card.child(render_inactive_password_manage_row(
                 view, auth_mode, theme, cx,
             ))
+        })
+        .when(view.login_screen_access.supported, |card| {
+            card.child(render_login_screen_row(view, theme, cx))
         })
         .child(setting_row(
             "Allow file transfer during remote assistance",

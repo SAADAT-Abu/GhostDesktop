@@ -3,6 +3,7 @@
 pub mod acceptance_capturer;
 pub mod account_sync;
 mod app_catalog;
+mod clipboard_poll_send;
 pub mod controlled_banner_prefs;
 pub mod desktop_prefs;
 pub mod device_hygiene;

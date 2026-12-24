@@ -94,6 +94,7 @@ pub use tools::{
     ClipboardDelivery, DEFAULT_SCROLLBACK_LINES, FileTransferService, PortForwardService,
     SendBytesOptions, TerminalCell, TerminalCellFlags, TerminalColor, TerminalCursor,
     TerminalScreenGrid, clipboard_payload_len, deliver_clipboard_control,
+    deliver_clipboard_control_once,
 };
 pub use viewer::{
     OLD_TRANSPORT_MICRO_TIMEOUT, ViewerConnectRequest, ViewerSessionOrchestrator,

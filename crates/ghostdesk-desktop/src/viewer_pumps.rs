@@ -652,11 +652,16 @@ pub(crate) async fn start_viewer_pipelines(
                                     }
                                     continue;
                                 }
-                                match send_clipboard_control(
-                                    &t_clip,
+                                match crate::clipboard_poll_send::send_polled_clipboard(
+                                    &sess_clip.clipboard_send_arbiter,
+                                    t_clip.as_ref(),
                                     &c_clip,
-                                    "clipboard_update",
-                                    &ControlMessage::ClipboardUpdate(payload),
+                                    payload,
+                                    || {
+                                        sess_clip.clipboard_sync.load(Ordering::Acquire)
+                                            && !sess_clip.closed_by_user.load(Ordering::Acquire)
+                                            && clipboard.change_sequence() == seq_before
+                                    },
                                 )
                                 .await
                                 {

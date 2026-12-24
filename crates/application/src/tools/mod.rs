@@ -14,7 +14,10 @@ pub mod virtual_clip_shelf;
 pub mod virtual_clip_stream;
 pub mod virtual_clip_tree;
 
-pub use clipboard_delivery::{ClipboardDelivery, clipboard_payload_len, deliver_clipboard_control};
+pub use clipboard_delivery::{
+    ClipboardDelivery, clipboard_payload_len, deliver_clipboard_control,
+    deliver_clipboard_control_once,
+};
 pub use file_transfer::{FileTransferService, SendBytesOptions};
 pub use port_forward::PortForwardService;
 pub use terminal_grid::{

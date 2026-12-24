@@ -299,8 +299,9 @@ impl ghostdesk_infrastructure::ClipboardBackend for MixedFormatClipboardBackend 
         Ok(())
     }
 
+    /// A sequence of 0 stands for a system without clipboard sequence numbers, such as Linux.
     fn change_sequence(&self) -> Option<u64> {
-        Some(self.seq.load(Ordering::SeqCst))
+        Some(self.seq.load(Ordering::SeqCst)).filter(|&seq| seq != 0)
     }
 
     fn read_files_raw(
@@ -659,6 +660,7 @@ struct GatedOfferPeer {
     second_entered: tokio::sync::Notify,
     second_seen_last_seq: AtomicU64,
     last_offered_file_seq: Arc<AtomicU64>,
+    fail_first: bool,
 }
 
 impl GatedOfferPeer {
@@ -671,6 +673,15 @@ impl GatedOfferPeer {
             second_entered: tokio::sync::Notify::new(),
             second_seen_last_seq: AtomicU64::new(u64::MAX),
             last_offered_file_seq,
+            fail_first: false,
+        }
+    }
+
+    /// The first send still waits at the gate, and then fails.
+    fn failing_first(last_offered_file_seq: Arc<AtomicU64>) -> Self {
+        Self {
+            fail_first: true,
+            ..Self::new(last_offered_file_seq)
         }
     }
 
@@ -698,6 +709,9 @@ impl PeerTransport for GatedOfferPeer {
             self.first_entered.notify_one();
             let _ =
                 tokio::time::timeout(Duration::from_secs(3), self.release_first.notified()).await;
+            if self.fail_first {
+                return Err(AppError::Transport("simulated first send failure".into()));
+            }
         } else if idx == 1 {
             self.second_seen_last_seq.store(
                 self.last_offered_file_seq.load(Ordering::Acquire),
@@ -861,4 +875,129 @@ async fn standalone_offer_confirm_failure_keeps_cursors_and_reoffers_same_seq() 
 
     cancel.cancel();
     let _ = poll.await;
+}
+
+async fn wait_for_sent(peer: &RecordingPeer, count: usize) -> Vec<ControlMessage> {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let sent = peer.sent();
+        if sent.len() >= count {
+            return sent;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "expected {count} clipboard messages, got: {sent:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// Copying the same text again after a file must reach the other computer, or it keeps the file.
+#[tokio::test]
+async fn standalone_same_text_after_a_file_offer_is_sent_again() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let file = temp.path().join("between.txt");
+    std::fs::write(&file, b"between").expect("write file");
+    let text = ClipboardPayload::Text("same text".to_owned());
+
+    let backend = Arc::new(MixedFormatClipboardBackend::new(
+        1,
+        text.clone(),
+        Vec::new(),
+    ));
+    let clipboard = Arc::new(ghostdesk_infrastructure::SystemClipboardPort::with_backend(
+        backend.clone(),
+    ));
+    let peer = Arc::new(RecordingPeer::new(0));
+    let cancel = CancellationToken::new();
+    let poll = spawn_poll(ClipboardPollArgs {
+        clipboard,
+        transport: peer.clone(),
+        shelf: Arc::new(VirtualClipboardShelf::new()),
+        features: Arc::new(AtomicU64::new(FEAT_BIDIR_VIRTUAL_FILE_TREE)),
+        last_offered_file_seq: Arc::new(AtomicU64::new(0)),
+        clipboard_send_arbiter: Arc::new(tokio::sync::Mutex::new(())),
+        outbound: ghostdesk_infrastructure::ClipboardOutboundGuard::new(),
+        cancel: cancel.clone(),
+    });
+
+    wait_for_sent(&peer, 1).await;
+    backend.set_files_copy(2, vec![file], ClipboardPayload::Text("path".to_owned()));
+    let sent = wait_for_sent(&peer, 2).await;
+    assert!(matches!(
+        sent[1],
+        ControlMessage::ClipboardVirtualFilesOffer {
+            withdrawn: false,
+            ..
+        }
+    ));
+    backend.set_text_copy(3, text.clone());
+    let sent = wait_for_sent(&peer, 3).await;
+    assert!(
+        matches!(&sent[2], ControlMessage::ClipboardUpdate(payload) if *payload == text),
+        "the repeated text must replace the file, got: {sent:?}"
+    );
+
+    cancel.cancel();
+    let _ = poll.await;
+}
+
+/// A timed send that failed must not come back after a paste has sent newer content.
+#[tokio::test]
+async fn standalone_failed_poll_send_never_overwrites_newer_pasted_text() {
+    // The second case has no sequence numbers, so only reading again can reveal the new content.
+    for (old_seq, new_seq) in [(1, 2), (0, 0)] {
+        let old = ClipboardPayload::Text("old".to_owned());
+        let new = ClipboardPayload::Text("new".to_owned());
+        let backend = Arc::new(MixedFormatClipboardBackend::new(
+            old_seq,
+            old.clone(),
+            Vec::new(),
+        ));
+        let clipboard = Arc::new(ghostdesk_infrastructure::SystemClipboardPort::with_backend(
+            backend.clone(),
+        ));
+        let last_offered_file_seq = Arc::new(AtomicU64::new(0));
+        let peer = Arc::new(GatedOfferPeer::failing_first(last_offered_file_seq.clone()));
+        let transport: Arc<dyn PeerTransport> = peer.clone();
+        let clipboard_send_arbiter = Arc::new(tokio::sync::Mutex::new(()));
+        let cancel = CancellationToken::new();
+        let poll = spawn_poll(ClipboardPollArgs {
+            clipboard: clipboard.clone(),
+            transport: transport.clone(),
+            shelf: Arc::new(VirtualClipboardShelf::new()),
+            features: Arc::new(AtomicU64::new(0)),
+            last_offered_file_seq: last_offered_file_seq.clone(),
+            clipboard_send_arbiter: clipboard_send_arbiter.clone(),
+            outbound: ghostdesk_infrastructure::ClipboardOutboundGuard::new(),
+            cancel: cancel.clone(),
+        });
+
+        tokio::time::timeout(Duration::from_secs(3), peer.first_entered.notified())
+            .await
+            .expect("the old text did not reach the send gate");
+        backend.set_text_copy(new_seq, new.clone());
+        peer.release_first.notify_one();
+        paste_sync_with_clipboard(
+            &clipboard,
+            &transport,
+            &last_offered_file_seq,
+            &clipboard_send_arbiter,
+            &cancel,
+        )
+        .await;
+        // Longer than the old 80 ms retry delay and two polling rounds.
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        cancel.cancel();
+        let _ = poll.await;
+
+        let sent = peer.sent();
+        assert!(!sent.is_empty(), "the new text was never sent");
+        assert!(
+            sent.iter().all(
+                |message| matches!(message, ControlMessage::ClipboardUpdate(payload) if *payload == new)
+            ),
+            "the old text was sent after the new one (sequence {old_seq}): {sent:?}"
+        );
+    }
 }

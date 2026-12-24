@@ -449,7 +449,10 @@ fn spawn_poll(args: ClipboardPollArgs) -> JoinHandle<()> {
             {
                 continue;
             }
-            match clipboard.poll_changed().await {
+            // `poll_changed()` remembers the last text for every reader of this clipboard, so it
+            // would hide the same text copied again after a file, or after a failed send.
+            // This loop's own cursor and `last_sent` already prevent repeats.
+            match clipboard.read().await {
                 Ok(Some(payload)) => {
                     if cancel.is_cancelled() || clipboard.change_sequence() != text_seq_before {
                         continue;
@@ -473,13 +476,15 @@ fn spawn_poll(args: ClipboardPollArgs) -> JoinHandle<()> {
                         }
                         continue;
                     }
-                    if !send_clipboard_control(
-                        &transport,
-                        &ControlMessage::ClipboardUpdate(payload),
+                    let outcome = crate::clipboard_poll_send::send_polled_clipboard(
+                        &clipboard_send_arbiter,
+                        transport.as_ref(),
                         &cancel,
+                        payload,
+                        || clipboard.change_sequence() == text_seq_before,
                     )
-                    .await
-                    {
+                    .await;
+                    if outcome != ghostdesk_application::ClipboardDelivery::Sent {
                         continue;
                     }
                     last_sent = Some((outbound.generation(), digest));

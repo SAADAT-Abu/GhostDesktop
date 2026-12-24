@@ -538,36 +538,36 @@ fn tagged_move_auto_avoidance_gates_cooldown_oscillation_and_generation() {
             tagged_move_context((900, 1000), bottom_rect, 100, false),
         ),
         (
-            InputOrigin::GhostdeskTagged,
+            InputOrigin::GhostDeskTagged,
             BannerInputEvent::ClientMove,
             tagged_move_context((100, 100), bottom_rect, 100, false),
         ),
         (
-            InputOrigin::GhostdeskTagged,
+            InputOrigin::GhostDeskTagged,
             BannerInputEvent::MouseActivate,
             tagged_move_context((900, 1000), bottom_rect, 100, false),
         ),
         (
-            InputOrigin::GhostdeskTagged,
+            InputOrigin::GhostDeskTagged,
             BannerInputEvent::ClientDown {
                 button: BannerMouseButton::Left,
             },
             tagged_move_context((900, 1000), bottom_rect, 100, false),
         ),
         (
-            InputOrigin::GhostdeskTagged,
+            InputOrigin::GhostDeskTagged,
             BannerInputEvent::ClientUp {
                 button: BannerMouseButton::Left,
             },
             tagged_move_context((900, 1000), bottom_rect, 100, false),
         ),
         (
-            InputOrigin::GhostdeskTagged,
+            InputOrigin::GhostDeskTagged,
             BannerInputEvent::Keyboard,
             tagged_move_context((900, 1000), bottom_rect, 100, false),
         ),
         (
-            InputOrigin::GhostdeskTagged,
+            InputOrigin::GhostDeskTagged,
             BannerInputEvent::ClientMove,
             tagged_move_context((900, 1000), bottom_rect, 100, true),
         ),
@@ -579,13 +579,13 @@ fn tagged_move_auto_avoidance_gates_cooldown_oscillation_and_generation() {
     }
 
     let first = state.process(
-        InputOrigin::GhostdeskTagged,
+        InputOrigin::GhostDeskTagged,
         BannerInputEvent::ClientMove,
         tagged_move_context((900, 1000), bottom_rect, 100, false),
     );
     assert!(first.consume && first.request_avoidance);
     let burst = state.process(
-        InputOrigin::GhostdeskTagged,
+        InputOrigin::GhostDeskTagged,
         BannerInputEvent::NonClientMove,
         tagged_move_context((902, 1001), bottom_rect, 120, false),
     );
@@ -593,7 +593,7 @@ fn tagged_move_auto_avoidance_gates_cooldown_oscillation_and_generation() {
 
     state.finish_avoidance_attempt(100, bottom_rect);
     let stayed_after_cooldown = state.process(
-        InputOrigin::GhostdeskTagged,
+        InputOrigin::GhostDeskTagged,
         BannerInputEvent::ClientMove,
         tagged_move_context(
             (900, 1000),
@@ -605,14 +605,14 @@ fn tagged_move_auto_avoidance_gates_cooldown_oscillation_and_generation() {
     assert!(!stayed_after_cooldown.request_avoidance);
 
     let chased_too_soon = state.process(
-        InputOrigin::GhostdeskTagged,
+        InputOrigin::GhostDeskTagged,
         BannerInputEvent::NonClientMove,
         tagged_move_context((900, 30), top_rect, 100 + AVOIDANCE_COOLDOWN_MS - 1, false),
     );
     assert!(!chased_too_soon.request_avoidance);
 
     let chased_after_cooldown = state.process(
-        InputOrigin::GhostdeskTagged,
+        InputOrigin::GhostDeskTagged,
         BannerInputEvent::NonClientMove,
         tagged_move_context((900, 30), top_rect, 100 + AVOIDANCE_COOLDOWN_MS, false),
     );
@@ -647,7 +647,7 @@ fn tagged_move_auto_avoidance_gates_cooldown_oscillation_and_generation() {
     assert!(
         !state
             .process(
-                InputOrigin::GhostdeskTagged,
+                InputOrigin::GhostDeskTagged,
                 BannerInputEvent::ClientMove,
                 tagged_move_context((900, 1000), bottom_rect, 2_000, false),
             )
@@ -663,7 +663,7 @@ fn tagged_move_auto_avoidance_gates_cooldown_oscillation_and_generation() {
     assert!(
         !state
             .process(
-                InputOrigin::GhostdeskTagged,
+                InputOrigin::GhostDeskTagged,
                 BannerInputEvent::ClientMove,
                 tagged_move_context((900, 1000), bottom_rect, 2_000, false),
             )
@@ -678,7 +678,7 @@ fn tagged_move_auto_avoidance_gates_cooldown_oscillation_and_generation() {
         .process_message(
             HWND,
             gen1,
-            InputOrigin::GhostdeskTagged,
+            InputOrigin::GhostDeskTagged,
             BannerInputEvent::ClientMove,
             tagged_move_context((900, 1000), bottom_rect, 100, false),
         )

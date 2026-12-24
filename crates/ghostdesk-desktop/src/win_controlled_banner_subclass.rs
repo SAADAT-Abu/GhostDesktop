@@ -238,7 +238,7 @@ mod win32 {
     }
 
     fn needs_geometry(origin: InputOrigin, event: BannerInputEvent) -> bool {
-        if origin == InputOrigin::GhostdeskTagged {
+        if origin == InputOrigin::GhostDeskTagged {
             return is_move_event(event);
         }
         matches!(

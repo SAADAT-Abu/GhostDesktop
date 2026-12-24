@@ -67,7 +67,7 @@ pub fn render_lan_discovery_card(
                     IconName::Wifi,
                     "No other devices found on the LAN yet",
                     Some(SharedString::from(
-                        "GhostDesk devices on the same subnet with mDNS enabled appear here automatically for zero-latency direct connections",
+                        "GhostDesk devices on the same network link with mDNS on appear here and can be reached directly",
                     )),
                 )),
         );

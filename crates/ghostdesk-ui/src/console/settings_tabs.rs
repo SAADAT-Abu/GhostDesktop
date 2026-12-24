@@ -231,11 +231,18 @@ pub(crate) fn render_network_tab(
             }
         });
 
+    let is_disabled_selected = !is_custom_relay && matches!(relay_policy, RelayPolicy::Disabled);
+    let relay_policy_desc = if is_disabled_selected {
+        "mDNS finds devices on the same network link only. To connect across VLANs or subnets, use a full gd1: ticket with a reachable IP and UDP port, and make sure both sides' routing and firewalls allow UDP. If a direct connection is not possible, turn on the default N0 relay or your own."
+    } else {
+        "Tries a direct UDP connection first and uses the end-to-end encrypted relay only if that fails"
+    };
+
     let relay_card = panel_card(theme)
         .child(section_header(theme, "P2P transport & relay policy", None))
         .child(setting_row(
             "Iroh relay policy",
-            "Prefers UDP hole punching for direct connections, falling back to an end-to-end encrypted relay automatically only when traversal fails",
+            relay_policy_desc,
             true,
             theme,
             div()
@@ -281,8 +288,8 @@ pub(crate) fn render_network_tab(
                 ))
                 .child(choice_button(
                     "settings-relay-off",
-                    "LAN direct only",
-                    !is_custom_relay && matches!(relay_policy, RelayPolicy::Disabled),
+                    "Direct only (no relay)",
+                    is_disabled_selected,
                     theme,
                     cx.listener(|view, _, window, cx| {
                         view.editing_custom_relay = false;

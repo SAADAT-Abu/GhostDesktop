@@ -69,8 +69,11 @@ use bootstrap::{
     spawn_temporary_pin_watchdog,
 };
 
+#[cfg(windows)]
+use crate::controlled_banner_prefs::ControlledBannerAnchor;
 use crate::{
     account_sync::{AccountSyncInit, AccountSyncManager},
+    controlled_banner_prefs::ControlledBannerPrefsStore,
     desktop_prefs::DesktopPrefsManager,
     host_service::HostRuntimeService,
     port_forward_runtime::PortForwardRuntime,
@@ -112,6 +115,7 @@ pub struct DesktopRuntime {
     pub identity_store: NodeIdentityStore,
     pub password_store: UnattendedPasswordStore,
     pub prefs: Arc<DesktopPrefsManager>,
+    pub banner_prefs: Arc<ControlledBannerPrefsStore>,
     pub permission_checker: Arc<dyn PlatformPermissionPort>,
     pub power_control: Arc<dyn HostPowerControlPort>,
     pub clipboard: Arc<SystemClipboardPort>,
@@ -242,6 +246,7 @@ impl DesktopRuntime {
             layout.root(),
             isolated_env,
         ));
+        let banner_prefs = Arc::new(ControlledBannerPrefsStore::load(layout.root()));
         if !isolated_env
             && let Ok(actual) = prefs.is_auto_start_enabled()
             && actual != settings.launch_on_startup
@@ -513,6 +518,7 @@ impl DesktopRuntime {
             identity_store,
             password_store,
             prefs,
+            banner_prefs,
             permission_checker,
             power_control,
             clipboard,
@@ -560,5 +566,28 @@ impl DesktopRuntime {
         rt.account_sync.attach_desktop_runtime(&rt);
         rt.set_cached_devices(raw_initial_devices);
         Ok(rt)
+    }
+
+    pub fn save_controlled_banner_collapsed_async(&self, collapsed: bool) {
+        let store = Arc::clone(&self.banner_prefs);
+        let seq = store.alloc_collapsed_seq();
+        self.runtime_handle.spawn_blocking(move || {
+            if let Err(err) = store.save_collapsed_with_seq(collapsed, seq) {
+                tracing::warn!(
+                    "Could not save the capsule's collapsed state in the background: {err}"
+                );
+            }
+        });
+    }
+
+    #[cfg(windows)]
+    pub fn save_controlled_banner_anchor_async(&self, anchor: ControlledBannerAnchor) {
+        let store = Arc::clone(&self.banner_prefs);
+        let seq = store.alloc_anchor_seq();
+        self.runtime_handle.spawn_blocking(move || {
+            if let Err(err) = store.save_anchor_with_seq(anchor, seq) {
+                tracing::warn!("Could not save the capsule's position in the background: {err}");
+            }
+        });
     }
 }

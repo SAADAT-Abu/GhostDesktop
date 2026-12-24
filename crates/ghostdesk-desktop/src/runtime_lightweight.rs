@@ -388,7 +388,8 @@ impl DesktopRuntime {
                 .send_control(&ControlMessage::PeerCapabilitiesExt {
                     feature_bits: ghostdesk_application::FEAT_APPS_CATALOG_V2
                         | ghostdesk_protocol::FEAT_APP_ICONS
-                        | ghostdesk_protocol::FEAT_STANDALONE_APP_CATALOG,
+                        | ghostdesk_protocol::FEAT_STANDALONE_APP_CATALOG
+                        | ghostdesk_protocol::FEAT_TRANSFER_RESOLVED_PATH,
                     hw_encode: false,
                     capture_backend: String::new(),
                 })

@@ -788,7 +788,7 @@ fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), String>
     write_raw_atomic(path, &bytes)
 }
 
-fn write_raw_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn write_raw_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .map_err(|err| format!("Failed to create the preference storage directory: {err}"))?;

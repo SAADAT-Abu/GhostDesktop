@@ -20,9 +20,10 @@ use ghostdesk_media::{
         CG_EVENT_FLAG_ALPHA_SHIFT, CG_EVENT_FLAG_ALTERNATE, CG_EVENT_FLAG_COMMAND,
         CG_EVENT_FLAG_CONTROL, CG_EVENT_FLAG_NUMERIC_PAD, CG_EVENT_FLAG_SECONDARY_FN,
         CG_EVENT_FLAG_SHIFT, MAC_SCROLL_LINES_PER_NOTCH, MAX_CGEVENT_UTF16_UNITS,
-        MacClickStateTracker, MacLogicalDisplayRect, MacModifierTracker, MacScrollAction,
-        MacScrollUnit, build_authoritative_cg_flags, chunk_unicode_for_cgevent,
-        compute_mac_scroll_action, map_normalized_to_mac_logical_point, split_grapheme_clusters,
+        MacClickStateTracker, MacHighResWheelAccumulator, MacLogicalDisplayRect,
+        MacModifierTracker, MacScrollAction, MacScrollUnit, build_authoritative_cg_flags,
+        chunk_unicode_for_cgevent, compute_mac_scroll_action, map_normalized_to_mac_logical_point,
+        split_grapheme_clusters,
     },
 };
 use ghostdesk_protocol::{ModifierFlags, MouseButton, hid::usage};
@@ -217,8 +218,13 @@ fn mac_click_state_flags_and_scroll_rules_are_accurate() {
             clear_shift_flag: false,
         })
     );
+    assert_eq!(compute_mac_scroll_action(0, -5, true, false), None);
+
+    let t0 = Instant::now();
+    let mut wheel = MacHighResWheelAccumulator::new();
+    assert_eq!(wheel.compute_action_at(0, -5, true, false, t0), None);
     assert_eq!(
-        compute_mac_scroll_action(0, -5, true, false),
+        wheel.compute_action_at(0, -5, true, false, t0 + Duration::from_millis(16)),
         Some(MacScrollAction {
             unit: MacScrollUnit::Pixel,
             wheel_y: -1,
@@ -226,6 +232,108 @@ fn mac_click_state_flags_and_scroll_rules_are_accurate() {
             clear_shift_flag: false,
         })
     );
+}
+
+#[test]
+fn mac_high_res_wheel_accumulator_conserves_total_and_isolates_axes() {
+    let t0 = Instant::now();
+    let mut acc = MacHighResWheelAccumulator::new();
+
+    let mut total_y = 0;
+    for i in 0..120 {
+        if let Some(action) =
+            acc.compute_action_at(0, 1, true, false, t0 + Duration::from_millis(i * 4))
+        {
+            assert_eq!(action.unit, MacScrollUnit::Pixel);
+            assert_eq!(action.wheel_x, 0);
+            total_y += action.wheel_y;
+        }
+    }
+    assert_eq!(total_y, 12);
+
+    let mut now = t0 + Duration::from_secs(1);
+    assert_eq!(acc.compute_action_at(0, -5, true, false, now), None);
+    now += Duration::from_millis(10);
+    assert_eq!(acc.compute_action_at(0, 5, true, false, now), None);
+    now += Duration::from_millis(10);
+    assert_eq!(
+        acc.compute_action_at(0, 5, true, false, now),
+        Some(MacScrollAction {
+            unit: MacScrollUnit::Pixel,
+            wheel_y: 1,
+            wheel_x: 0,
+            clear_shift_flag: false,
+        })
+    );
+
+    assert_eq!(acc.compute_action_at(5, -5, true, false, now), None);
+    now += Duration::from_millis(10);
+    assert_eq!(
+        acc.compute_action_at(0, 1, false, false, now),
+        Some(MacScrollAction {
+            unit: MacScrollUnit::Line,
+            wheel_y: MAC_SCROLL_LINES_PER_NOTCH,
+            wheel_x: 0,
+            clear_shift_flag: false,
+        })
+    );
+    now += Duration::from_millis(10);
+    assert_eq!(
+        acc.compute_action_at(5, -5, true, false, now),
+        Some(MacScrollAction {
+            unit: MacScrollUnit::Pixel,
+            wheel_y: 0,
+            wheel_x: 1,
+            clear_shift_flag: false,
+        })
+    );
+
+    now += Duration::from_millis(10);
+    assert_eq!(
+        acc.compute_action_at(0, -5, true, false, now),
+        Some(MacScrollAction {
+            unit: MacScrollUnit::Pixel,
+            wheel_y: -1,
+            wheel_x: 0,
+            clear_shift_flag: false,
+        })
+    );
+
+    now += Duration::from_millis(10);
+    assert_eq!(acc.compute_action_at(0, -5, true, false, now), None);
+    now += Duration::from_millis(10);
+    assert_eq!(acc.compute_action_at(0, -5, true, true, now), None);
+    now += Duration::from_millis(10);
+    assert_eq!(
+        acc.compute_action_at(0, -5, true, true, now),
+        Some(MacScrollAction {
+            unit: MacScrollUnit::Pixel,
+            wheel_y: 0,
+            wheel_x: -1,
+            clear_shift_flag: true,
+        })
+    );
+    now += Duration::from_millis(10);
+    assert_eq!(acc.compute_action_at(0, 5, true, true, now), None);
+    now += Duration::from_millis(10);
+    assert_eq!(acc.compute_action_at(0, 5, true, false, now), None);
+
+    now += Duration::from_millis(350);
+    assert_eq!(acc.compute_action_at(0, 5, true, false, now), None);
+    now += Duration::from_millis(10);
+    assert_eq!(
+        acc.compute_action_at(0, 5, true, false, now),
+        Some(MacScrollAction {
+            unit: MacScrollUnit::Pixel,
+            wheel_y: 1,
+            wheel_x: 0,
+            clear_shift_flag: false,
+        })
+    );
+
+    assert_eq!(acc.compute_action_at(0, 5, true, false, now), None);
+    acc.reset();
+    assert_eq!(acc.compute_action_at(0, 5, true, false, now), None);
 }
 
 /// Verifies the CoreAudio Process Tap 14.2+ version gate and the wraparound read/write integrity of

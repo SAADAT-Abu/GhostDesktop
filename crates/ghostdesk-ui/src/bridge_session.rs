@@ -241,6 +241,10 @@ pub trait SessionCommandBridge: Send + Sync {
         MacKeyMapping::default()
     }
 
+    fn wheel_system_scroll_scale(&self) -> crate::WheelSystemScrollScale {
+        crate::WheelSystemScrollScale::identity()
+    }
+
     fn supports_local_cursor_hiding(&self) -> bool {
         #[cfg(any(windows, target_os = "macos"))]
         {

@@ -23,8 +23,9 @@ use ghostdesk_ui::LocalNetProbeSnapshot;
 
 use crate::host_ext_handlers::WebRtcSessionSlot;
 
-pub const HOST_EXT_FEATURE_BITS: u64 =
-    ghostdesk_protocol::KNOWN_FEATURE_BITS | ghostdesk_protocol::FEAT_CURSOR_PRESENTATION;
+pub const HOST_EXT_FEATURE_BITS: u64 = ghostdesk_protocol::KNOWN_FEATURE_BITS
+    | ghostdesk_protocol::FEAT_CURSOR_PRESENTATION
+    | ghostdesk_protocol::FEAT_TRANSFER_RESOLVED_PATH;
 
 pub fn interactive_app_desktop() -> bool {
     cfg!(windows) && crate::virtual_clip_bridge::is_interactive_desktop_session()
@@ -261,23 +262,123 @@ pub(crate) fn reply_diag_probe_request(
     }
 }
 
-pub fn collect_offered_clipboard_files(
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ClipboardPostReadGate {
+    Proceed,
+    RetryLater,
+    Cancelled,
+}
+
+pub fn evaluate_clipboard_slow_read_gate(
+    live_ok: bool,
+    seq_before: Option<u64>,
+    seq_after: Option<u64>,
+) -> ClipboardPostReadGate {
+    if !live_ok {
+        ClipboardPostReadGate::Cancelled
+    } else if seq_after != seq_before {
+        ClipboardPostReadGate::RetryLater
+    } else {
+        ClipboardPostReadGate::Proceed
+    }
+}
+
+pub fn commit_file_offer_sent(
+    last_files_seq: &mut Option<u64>,
+    last_polled_seq: &mut Option<u64>,
+    last_sent: &mut Option<(u64, blake3::Hash)>,
+    candidate_files_seq: Option<u64>,
+    seq_before: Option<u64>,
+) {
+    *last_files_seq = candidate_files_seq;
+    *last_polled_seq = seq_before;
+    *last_sent = None;
+}
+
+pub fn should_skip_poll_for_same_seq(
+    seq_before: Option<u64>,
+    last_polled_seq: Option<u64>,
+) -> bool {
+    matches!(seq_before, Some(seq) if seq != 0 && last_polled_seq == Some(seq))
+}
+
+pub fn should_skip_pre_paste_for_offered_files(
+    current_seq: Option<u64>,
+    last_offered_file_seq: u64,
+) -> bool {
+    matches!(current_seq, Some(seq) if seq != 0 && last_offered_file_seq == seq)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum LegacyClipboardFilesOutcome {
+    Offered(Vec<ghostdesk_protocol::OfferedRemoteFile>),
+    Empty,
+    RetryLater,
+}
+
+#[derive(Debug)]
+pub struct PreparedLegacyClipboardFiles {
+    prepared_paths: Vec<PathBuf>,
+    files: Vec<ghostdesk_protocol::OfferedRemoteFile>,
+}
+
+impl PreparedLegacyClipboardFiles {
+    pub fn files(&self) -> &[ghostdesk_protocol::OfferedRemoteFile] {
+        &self.files
+    }
+
+    pub fn prepared_paths(&self) -> &[PathBuf] {
+        &self.prepared_paths
+    }
+
+    pub fn into_files(self) -> Vec<ghostdesk_protocol::OfferedRemoteFile> {
+        self.files
+    }
+
+    pub fn commit_whitelist(&self, file_guard: Option<&HostFileAccessGuard>) {
+        let _ = self.commit_whitelist_with_rollback(file_guard);
+    }
+
+    pub fn commit_whitelist_with_rollback(
+        &self,
+        file_guard: Option<&HostFileAccessGuard>,
+    ) -> Option<ghostdesk_infrastructure::ClipboardOfferRollback> {
+        file_guard.and_then(|guard| {
+            guard.commit_clipboard_offered_files_with_rollback(&self.prepared_paths)
+        })
+    }
+}
+
+#[derive(Debug)]
+pub enum PreparedLegacyClipboardFilesOutcome {
+    Prepared(PreparedLegacyClipboardFiles),
+    AllFiltered,
+    Empty,
+    RetryLater,
+}
+
+pub fn prepare_offered_clipboard_files_since(
     clipboard: &ghostdesk_infrastructure::SystemClipboardPort,
+    cursor: &mut Option<u64>,
     file_guard: Option<&HostFileAccessGuard>,
-) -> Option<Vec<ghostdesk_protocol::OfferedRemoteFile>> {
-    let raw_paths: Vec<PathBuf> = clipboard
-        .poll_changed_files()
-        .ok()
-        .flatten()?
-        .into_iter()
-        .take(64)
-        .collect();
-    let allowed_paths = match file_guard {
-        Some(guard) => guard.replace_clipboard_offered_files(&raw_paths),
+) -> PreparedLegacyClipboardFilesOutcome {
+    let prev_cursor = *cursor;
+    let raw_paths: Vec<PathBuf> = match clipboard.poll_changed_files_since(cursor) {
+        Ok(Some(paths)) if !paths.is_empty() => paths.into_iter().take(64).collect(),
+        Ok(_) => return PreparedLegacyClipboardFilesOutcome::Empty,
+        Err(err) => {
+            *cursor = prev_cursor;
+            tracing::warn!(%err, "The desktop host could not read the legacy clipboard file list; trying again on the next tick");
+            return PreparedLegacyClipboardFilesOutcome::RetryLater;
+        }
+    };
+    let candidate_paths = match file_guard {
+        Some(guard) => guard.prepare_clipboard_offered_files(&raw_paths),
         None => raw_paths,
     };
+    let mut accepted_paths = Vec::new();
     let mut offered = Vec::new();
-    for path in allowed_paths {
+    for path in candidate_paths {
         let Some(name) = path
             .file_name()
             .and_then(|n| n.to_str())
@@ -297,6 +398,46 @@ pub fn collect_offered_clipboard_files(
             remote_path: path.to_string_lossy().into_owned(),
             size_bytes: meta.len(),
         });
+        accepted_paths.push(path);
     }
-    (!offered.is_empty()).then_some(offered)
+    if offered.is_empty() {
+        PreparedLegacyClipboardFilesOutcome::AllFiltered
+    } else {
+        PreparedLegacyClipboardFilesOutcome::Prepared(PreparedLegacyClipboardFiles {
+            prepared_paths: accepted_paths,
+            files: offered,
+        })
+    }
+}
+
+pub fn collect_offered_clipboard_files_since(
+    clipboard: &ghostdesk_infrastructure::SystemClipboardPort,
+    cursor: &mut Option<u64>,
+    file_guard: Option<&HostFileAccessGuard>,
+) -> LegacyClipboardFilesOutcome {
+    match prepare_offered_clipboard_files_since(clipboard, cursor, file_guard) {
+        PreparedLegacyClipboardFilesOutcome::Prepared(prepared) => {
+            prepared.commit_whitelist(file_guard);
+            LegacyClipboardFilesOutcome::Offered(prepared.into_files())
+        }
+        PreparedLegacyClipboardFilesOutcome::AllFiltered => {
+            if let Some(guard) = file_guard {
+                guard.commit_clipboard_offered_files(&[]);
+            }
+            LegacyClipboardFilesOutcome::Empty
+        }
+        PreparedLegacyClipboardFilesOutcome::Empty => LegacyClipboardFilesOutcome::Empty,
+        PreparedLegacyClipboardFilesOutcome::RetryLater => LegacyClipboardFilesOutcome::RetryLater,
+    }
+}
+
+pub fn collect_offered_clipboard_files(
+    clipboard: &ghostdesk_infrastructure::SystemClipboardPort,
+    file_guard: Option<&HostFileAccessGuard>,
+) -> Option<Vec<ghostdesk_protocol::OfferedRemoteFile>> {
+    let mut cursor = None;
+    match collect_offered_clipboard_files_since(clipboard, &mut cursor, file_guard) {
+        LegacyClipboardFilesOutcome::Offered(files) => Some(files),
+        LegacyClipboardFilesOutcome::Empty | LegacyClipboardFilesOutcome::RetryLater => None,
+    }
 }

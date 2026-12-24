@@ -269,6 +269,7 @@ impl RemoteSessionView {
         }
         if gen_changed || left_streaming {
             self.path_feedback.reset();
+            self.input_bridge.reset_wheel_accumulator();
             self.reset_os_input_hooks();
             self.release_input_guard(cx);
             ui_changed = true;

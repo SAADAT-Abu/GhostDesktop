@@ -48,6 +48,7 @@ pub(crate) struct Bridge {
     pub ticket: Option<Ticket>,
     pub continuity: Option<InputContinuity>,
     pub candidate_request: Option<u64>,
+    pub wheel_system_scroll_scale: ghostdesk_ui::WheelSystemScrollScale,
 }
 
 impl Bridge {
@@ -58,12 +59,31 @@ impl Bridge {
         candidate_request: Option<u64>,
         sender: UnboundedSender<Intent>,
     ) -> Arc<Self> {
+        let wheel_system_scroll_scale =
+            crate::session_bridge::query_local_wheel_system_scroll_scale();
         Arc::new(Self {
             shell_id,
             ticket,
             continuity,
             candidate_request,
             sender,
+            wheel_system_scroll_scale,
+        })
+    }
+
+    pub fn rebind(
+        &self,
+        ticket: Option<Ticket>,
+        continuity: Option<InputContinuity>,
+        candidate_request: Option<u64>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            shell_id: self.shell_id,
+            ticket,
+            continuity,
+            candidate_request,
+            sender: self.sender.clone(),
+            wheel_system_scroll_scale: self.wheel_system_scroll_scale,
         })
     }
 }
@@ -139,6 +159,9 @@ impl StandaloneAppWindowBridge for Bridge {
     }
     fn detach_and_close(&self) {
         let _ = self.sender.send(Intent::Detach(self.shell_id));
+    }
+    fn wheel_system_scroll_scale(&self) -> ghostdesk_ui::WheelSystemScrollScale {
+        self.wheel_system_scroll_scale
     }
 }
 

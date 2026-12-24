@@ -145,6 +145,9 @@ pub enum WindowCommand {
     },
     SyncSystemCursorVisibility,
     SyncIncomingHostState,
+    SetControlledBannerCollapsed {
+        collapsed: bool,
+    },
     OpenBeingControlledConsole,
     SessionLocalShortcut {
         session_id: SessionId,

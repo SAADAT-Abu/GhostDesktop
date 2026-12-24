@@ -534,3 +534,30 @@ impl DesktopSessionBridge {
         Ok(())
     }
 }
+
+pub fn query_local_wheel_system_scroll_scale() -> ghostdesk_ui::WheelSystemScrollScale {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            SPI_GETWHEELSCROLLCHARS, SPI_GETWHEELSCROLLLINES, SystemParametersInfoW,
+        };
+        let query_spi = |action: u32| -> Option<u32> {
+            let mut value: u32 = 0;
+            let ok = unsafe {
+                SystemParametersInfoW(action, 0, (&mut value as *mut u32).cast(), 0) != 0
+            };
+            ok.then_some(value)
+        };
+        let lines = query_spi(SPI_GETWHEELSCROLLLINES);
+        let chars = query_spi(SPI_GETWHEELSCROLLCHARS);
+        ghostdesk_ui::WheelSystemScrollScale::from_windows_spi(lines, chars)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        ghostdesk_ui::WheelSystemScrollScale::linux_default()
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        ghostdesk_ui::WheelSystemScrollScale::identity()
+    }
+}

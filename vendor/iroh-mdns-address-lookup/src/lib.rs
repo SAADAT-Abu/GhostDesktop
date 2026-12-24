@@ -343,10 +343,7 @@ impl MdnsAddressLookup {
         let local_addrs: Watchable<Option<EndpointData>> = Watchable::default();
         let mut addrs_change = local_addrs.watch();
         let address_lookup_fut = async move {
-            let mut endpoint_addrs: HashMap<PublicKey, AddressLookupItem> = HashMap::default();
-            let mut last_subscriber_emit: HashMap<PublicKey, std::time::Instant> =
-                HashMap::default();
-            let mut subscribers = Subscribers::new();
+            let mut passive_state = MdnsPassiveState::new();
             let mut last_id = 0;
             let mut senders: HashMap<
                 PublicKey,
@@ -354,7 +351,7 @@ impl MdnsAddressLookup {
             > = HashMap::default();
             let mut timeouts = JoinSet::new();
             loop {
-                trace!(?endpoint_addrs, "Mdns Service loop tick");
+                trace!(endpoint_addrs = ?passive_state.endpoint_addrs, "Mdns Service loop tick");
                 let msg = tokio::select! {
                     msg = recv.recv() => {
                         msg
@@ -421,16 +418,12 @@ impl MdnsAddressLookup {
                                 ?discovered_endpoint_id,
                                 "removing endpoint from Mdns address book"
                             );
-                            endpoint_addrs.remove(&discovered_endpoint_id);
-                            last_subscriber_emit.remove(&discovered_endpoint_id);
-                            subscribers.send(DiscoveryEvent::Expired {
-                                endpoint_id: discovered_endpoint_id,
-                            });
+                            passive_state.on_expire(&discovered_endpoint_id);
                             continue;
                         }
 
                         let item = peer_to_discovery_item(&peer_info, &discovered_endpoint_id);
-                        let changed = cache_discovery(&mut endpoint_addrs, item.clone());
+                        let changed = passive_state.cache_discovered(item.clone());
                         let mut resolved = false;
                         if changed {
                             debug!(
@@ -452,26 +445,21 @@ impl MdnsAddressLookup {
                         // have been "passively" discovered; for unchanged live peers, emit a throttled
                         // heartbeat refresh so downstream TTL caches keep active LAN peers alive
                         let now = std::time::Instant::now();
-                        if !resolved
-                            && should_emit_subscriber_discovery(
+                        if !resolved {
+                            passive_state.emit_passive_discovered(
+                                discovered_endpoint_id,
+                                &item,
                                 changed,
-                                last_subscriber_emit.get(&discovered_endpoint_id).copied(),
                                 now,
                                 SUBSCRIBER_REFRESH_INTERVAL,
-                            )
-                        {
-                            last_subscriber_emit.insert(discovered_endpoint_id, now);
-                            subscribers.send(DiscoveryEvent::Discovered {
-                                endpoint_info: item.endpoint_info().clone(),
-                                last_updated: item.last_updated(),
-                            });
+                            );
                         }
                     }
                     Message::Resolve(endpoint_id, sender) => {
                         let id = last_id + 1;
                         last_id = id;
                         trace!(?endpoint_id, "Mdns Message::SendAddrs");
-                        if let Some(item) = endpoint_addrs.get(&endpoint_id) {
+                        if let Some(item) = passive_state.endpoint_addrs.get(&endpoint_id) {
                             debug!(?item, "sending AddressLookupItem");
                             sender.send(Ok(item.clone())).await.ok();
                         }
@@ -503,31 +491,7 @@ impl MdnsAddressLookup {
                     }
                     Message::Subscribe(subscriber) => {
                         trace!("Mdns Message::Subscribe");
-                        let now = std::time::Instant::now();
-                        let mut closed = false;
-                        for (peer_id, item) in &endpoint_addrs {
-                            match subscriber.try_send(DiscoveryEvent::Discovered {
-                                endpoint_info: item.endpoint_info().clone(),
-                                last_updated: item.last_updated(),
-                            }) {
-                                Ok(()) => {
-                                    last_subscriber_emit.insert(*peer_id, now);
-                                }
-                                Err(TrySendError::Full(_)) => {
-                                    warn!(
-                                        ?peer_id,
-                                        "dropping initial mDNS replay event: subscriber channel full"
-                                    );
-                                }
-                                Err(TrySendError::Closed(_)) => {
-                                    closed = true;
-                                    break;
-                                }
-                            }
-                        }
-                        if !closed {
-                            subscribers.push(subscriber);
-                        }
+                        passive_state.on_subscribe(subscriber);
                     }
                 }
             }
@@ -635,6 +599,81 @@ fn should_emit_subscriber_discovery(
 ) -> bool {
     changed
         || last_emitted.is_none_or(|prev| now.saturating_duration_since(prev) >= refresh_interval)
+}
+
+#[derive(Debug)]
+struct MdnsPassiveState {
+    endpoint_addrs: HashMap<PublicKey, AddressLookupItem>,
+    last_subscriber_emit: HashMap<PublicKey, std::time::Instant>,
+    subscribers: Subscribers,
+}
+
+impl MdnsPassiveState {
+    fn new() -> Self {
+        Self {
+            endpoint_addrs: HashMap::default(),
+            last_subscriber_emit: HashMap::default(),
+            subscribers: Subscribers::new(),
+        }
+    }
+
+    fn on_subscribe(&mut self, subscriber: mpsc::Sender<DiscoveryEvent>) -> bool {
+        for (peer_id, item) in &self.endpoint_addrs {
+            match subscriber.try_send(DiscoveryEvent::Discovered {
+                endpoint_info: item.endpoint_info().clone(),
+                last_updated: item.last_updated(),
+            }) {
+                Ok(()) => {}
+                Err(TrySendError::Full(_)) => {
+                    warn!(
+                        ?peer_id,
+                        "dropping initial mDNS replay event: subscriber channel full"
+                    );
+                }
+                Err(TrySendError::Closed(_)) => {
+                    return false;
+                }
+            }
+        }
+        self.subscribers.push(subscriber);
+        true
+    }
+
+    fn on_expire(&mut self, endpoint_id: &PublicKey) {
+        self.endpoint_addrs.remove(endpoint_id);
+        self.last_subscriber_emit.remove(endpoint_id);
+        self.subscribers.send(DiscoveryEvent::Expired {
+            endpoint_id: *endpoint_id,
+        });
+    }
+
+    fn cache_discovered(&mut self, item: AddressLookupItem) -> bool {
+        cache_discovery(&mut self.endpoint_addrs, item)
+    }
+
+    fn emit_passive_discovered(
+        &mut self,
+        endpoint_id: PublicKey,
+        item: &AddressLookupItem,
+        changed: bool,
+        now: std::time::Instant,
+        refresh_interval: Duration,
+    ) -> bool {
+        if !should_emit_subscriber_discovery(
+            changed,
+            self.last_subscriber_emit.get(&endpoint_id).copied(),
+            now,
+            refresh_interval,
+        ) {
+            return false;
+        }
+        self.last_subscriber_emit.insert(endpoint_id, now);
+        self.subscribers.send(DiscoveryEvent::Discovered {
+            endpoint_info: item.endpoint_info().clone(),
+            last_updated: item.last_updated(),
+        });
+        true
+    }
 }
 
 /// Caches the latest discovery item for an endpoint.
@@ -812,46 +851,6 @@ mod tests {
             lookup_duration(Duration::from_secs(60)),
             Duration::from_secs(77)
         );
-    }
-
-    #[test]
-    fn subscriber_discovery_heartbeat_is_throttled_and_refreshes_stable_peers() {
-        let t0 = std::time::Instant::now();
-        let interval = Duration::from_secs(5);
-
-        // Changed endpoint always emits, even immediately after a previous emit.
-        assert!(should_emit_subscriber_discovery(true, None, t0, interval));
-        assert!(should_emit_subscriber_discovery(
-            true,
-            Some(t0),
-            t0 + Duration::from_millis(700),
-            interval
-        ));
-
-        // Unchanged endpoint without prior emit emits immediately.
-        assert!(should_emit_subscriber_discovery(false, None, t0, interval));
-
-        // Unchanged endpoint within the refresh interval is throttled.
-        assert!(!should_emit_subscriber_discovery(
-            false,
-            Some(t0),
-            t0 + Duration::from_millis(700),
-            interval
-        ));
-        assert!(!should_emit_subscriber_discovery(
-            false,
-            Some(t0),
-            t0 + Duration::from_millis(4999),
-            interval
-        ));
-
-        // Unchanged endpoint once refresh interval has elapsed emits a heartbeat refresh.
-        assert!(should_emit_subscriber_discovery(
-            false,
-            Some(t0),
-            t0 + Duration::from_secs(5),
-            interval
-        ));
     }
 
     /// This module's name signals nextest to run test in a single thread (no other concurrent
@@ -1190,3 +1189,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/subscriber_heartbeat.rs"]
+mod subscriber_heartbeat_tests;

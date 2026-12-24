@@ -230,12 +230,56 @@ pub(crate) struct ClipboardTxArgs {
     pub cancel: CancellationToken,
 }
 
+enum LegacyOfferStep {
+    Offered(
+        Vec<ghostdesk_protocol::OfferedRemoteFile>,
+        Option<ghostdesk_infrastructure::ClipboardOfferRollback>,
+    ),
+    Empty,
+    RetryLater,
+    Cancelled,
+}
+
+fn rollback_file_guard_if_live(
+    file_guard: &ghostdesk_infrastructure::HostFileAccessGuard,
+    gate: Option<&Arc<crate::session_pumps::clip_bulk::ClipGate>>,
+    epoch: Option<&CancellationToken>,
+    rollback: Option<ghostdesk_infrastructure::ClipboardOfferRollback>,
+) {
+    let Some(rollback) = rollback else {
+        return;
+    };
+    match (gate, epoch) {
+        (Some(gate), Some(token)) => {
+            let _ = gate.with_epoch(token, || {
+                file_guard.rollback_clipboard_offered_files(rollback)
+            });
+        }
+        _ => {
+            let _ = file_guard.rollback_clipboard_offered_files(rollback);
+        }
+    }
+}
+
+fn host_clipboard_live(
+    args: &ClipboardTxArgs,
+    epoch: Option<&CancellationToken>,
+    require_file_transfer: bool,
+) -> bool {
+    !args.cancel.is_cancelled()
+        && args.clipboard_sync_enabled.load(Ordering::SeqCst)
+        && args.orchestrator.owns_clipboard_sync(args.session_id)
+        && (!require_file_transfer || args.allow_file_transfer)
+        && epoch.is_none_or(|token| !token.is_cancelled())
+}
+
 pub(crate) fn spawn_clipboard_tx_task(args: ClipboardTxArgs) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(CLIPBOARD_POLL_INTERVAL);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         interval.tick().await;
         let mut last_polled_seq: Option<u64> = None;
+        let mut last_files_seq: Option<u64> = None;
         let mut last_sent: Option<(u64, blake3::Hash)> = None;
         let mut next_offer_id = 1_u64;
 
@@ -265,64 +309,298 @@ pub(crate) fn spawn_clipboard_tx_task(args: ClipboardTxArgs) -> JoinHandle<()> {
                             let caps = peer_caps.clone();
                             let gate = args.clip_gate.clone();
                             let offer_epoch = epoch.clone();
-                            if let Ok(Some(offer_msg)) = tokio::task::spawn_blocking(move || {
-                                if let (Some(gate), Some(token)) = (gate, offer_epoch) {
-                                    gate.with_epoch(&token, || crate::session_vclip_bridge::collect_virtual_clipboard_tree_offer(&sc, &fg, &shelf, &caps)).flatten()
-                                } else {
-                                    crate::session_vclip_bridge::collect_virtual_clipboard_tree_offer(&sc, &fg, &shelf, &caps)
-                                }
+                            let cancel_bg = args.cancel.clone();
+                            let sync_bg = Arc::clone(&args.clipboard_sync_enabled);
+                            let orch_bg = Arc::clone(&args.orchestrator);
+                            let sid_bg = args.session_id;
+                            let allow_ft_bg = args.allow_file_transfer;
+                            let files_cursor = last_files_seq;
+                            let join = tokio::task::spawn_blocking(move || {
+                                use crate::session_vclip_bridge::{
+                                    VirtualClipboardCollectContext,
+                                    collect_virtual_clipboard_tree_offer_since_with_rollback,
+                                };
+                                let mut cursor = files_cursor;
+                                let ctx = VirtualClipboardCollectContext {
+                                    clipboard: &sc,
+                                    file_guard: &fg,
+                                    shelf: &shelf,
+                                    peer_caps: &caps,
+                                    expected_seq: seq_before,
+                                };
+                                let can_commit = || {
+                                    !cancel_bg.is_cancelled()
+                                        && sync_bg.load(Ordering::SeqCst)
+                                        && orch_bg.owns_clipboard_sync(sid_bg)
+                                        && allow_ft_bg
+                                        && offer_epoch.as_ref().is_none_or(|t| !t.is_cancelled())
+                                };
+                                let (outcome, offer_id, rollback) =
+                                    collect_virtual_clipboard_tree_offer_since_with_rollback(
+                                        &ctx,
+                                        &mut cursor,
+                                        can_commit,
+                                        |commit_op| match (&gate, &offer_epoch) {
+                                            (Some(gate), Some(token)) => {
+                                                gate.with_epoch(token, commit_op)
+                                            }
+                                            _ => Some(commit_op()),
+                                        },
+                                    );
+                                (cursor, outcome, offer_id, rollback)
                             })
-                            .await
-                            {
-                                if epoch.as_ref().is_some_and(|token| token.is_cancelled()) {
-                                    args.virtual_clip_shelf.clear_and_withdraw();
-                                    args.file_guard.clear_clipboard_offered_files();
+                            .await;
+                            match join {
+                                Ok((
+                                    cursor,
+                                    crate::session_vclip_bridge::VirtualClipboardCollectOutcome::Offer(
+                                        offer_msg,
+                                    ),
+                                    offer_id,
+                                    rollback,
+                                )) => {
+                                    let offer_guard = offer_id
+                                        .map(|id| args.virtual_clip_shelf.guard_pending_offer(id));
+                                    if !host_clipboard_live(&args, epoch.as_ref(), true) {
+                                        if let Some(guard) = offer_guard {
+                                            guard.disarm();
+                                        }
+                                        args.virtual_clip_shelf.clear_and_withdraw();
+                                        args.file_guard.clear_clipboard_offered_files();
+                                        continue;
+                                    }
+                                    if args.clipboard.change_sequence() != seq_before {
+                                        if let Some(guard) = offer_guard {
+                                            guard.revoke();
+                                        }
+                                        rollback_file_guard_if_live(
+                                            &args.file_guard,
+                                            args.clip_gate.as_ref(),
+                                            epoch.as_ref(),
+                                            rollback,
+                                        );
+                                        continue;
+                                    }
+                                    if args
+                                        .webrtc_slot
+                                        .send_control_prefer_p2p(&args.peer, &offer_msg)
+                                        .await
+                                        .is_err()
+                                    {
+                                        if let Some(guard) = offer_guard {
+                                            guard.revoke();
+                                        }
+                                        rollback_file_guard_if_live(
+                                            &args.file_guard,
+                                            args.clip_gate.as_ref(),
+                                            epoch.as_ref(),
+                                            rollback,
+                                        );
+                                        tracing::warn!("Could not send the host's clipboard file offer; withdrew the candidate snapshot and will try again on the next tick");
+                                        continue;
+                                    }
+                                    if !offer_guard.is_some_and(|guard| guard.confirm()) {
+                                        rollback_file_guard_if_live(
+                                            &args.file_guard,
+                                            args.clip_gate.as_ref(),
+                                            epoch.as_ref(),
+                                            rollback,
+                                        );
+                                        continue;
+                                    }
+                                    crate::session_vclip_bridge::commit_file_offer_sent(
+                                        &mut last_files_seq,
+                                        &mut last_polled_seq,
+                                        &mut last_sent,
+                                        cursor,
+                                        seq_before,
+                                    );
                                     continue;
                                 }
-                                if args
-                                    .webrtc_slot
-                                    .send_control_prefer_p2p(&args.peer, &offer_msg)
-                                    .await
-                                    .is_err()
-                                {
-                                    tracing::warn!("Sending the host clipboard file offer failed; keep polling and retry on the next tick");
+                                Ok((_, crate::session_vclip_bridge::VirtualClipboardCollectOutcome::RetryLater | crate::session_vclip_bridge::VirtualClipboardCollectOutcome::Cancelled, _, _)) => {
+                                    continue;
                                 }
-                                last_polled_seq = seq_before;
-                                continue;
+                                Ok((cursor, crate::session_vclip_bridge::VirtualClipboardCollectOutcome::Empty, _, _)) => {
+                                    if !host_clipboard_live(&args, epoch.as_ref(), true)
+                                        || args.clipboard.change_sequence() != seq_before
+                                    {
+                                        continue;
+                                    }
+                                    last_files_seq = cursor;
+                                }
+                                Err(err) => {
+                                    tracing::warn!(%err, "The headless host's clipboard file tree task ended abnormally; skipping this round");
+                                    continue;
+                                }
                             }
                         } else if peer_caps.supports(ghostdesk_protocol::FEAT_REMOTE_FILE_OFFER) {
                             let sc = Arc::clone(&args.clipboard);
                             let fg = Arc::clone(&args.file_guard);
-                            if let Ok(Some(files)) = tokio::task::spawn_blocking(move || {
-                                crate::host_net_diag::collect_offered_clipboard_files(&sc, Some(&fg))
+                            let gate = args.clip_gate.clone();
+                            let offer_epoch = epoch.clone();
+                            let cancel_bg = args.cancel.clone();
+                            let sync_bg = Arc::clone(&args.clipboard_sync_enabled);
+                            let orch_bg = Arc::clone(&args.orchestrator);
+                            let sid_bg = args.session_id;
+                            let allow_ft_bg = args.allow_file_transfer;
+                            let files_cursor = last_files_seq;
+                            let join = tokio::task::spawn_blocking(move || {
+                                use crate::host_net_diag::{
+                                    PreparedLegacyClipboardFilesOutcome,
+                                    prepare_offered_clipboard_files_since,
+                                };
+                                let mut cursor = files_cursor;
+                                let prepared = prepare_offered_clipboard_files_since(
+                                    &sc,
+                                    &mut cursor,
+                                    Some(&fg),
+                                );
+                                let live_ok = !cancel_bg.is_cancelled()
+                                    && sync_bg.load(Ordering::SeqCst)
+                                    && orch_bg.owns_clipboard_sync(sid_bg)
+                                    && allow_ft_bg
+                                    && offer_epoch.as_ref().is_none_or(|t| !t.is_cancelled());
+                                if !live_ok {
+                                    return (files_cursor, LegacyOfferStep::Cancelled);
+                                }
+                                if sc.change_sequence() != seq_before {
+                                    return (files_cursor, LegacyOfferStep::RetryLater);
+                                }
+                                match prepared {
+                                    PreparedLegacyClipboardFilesOutcome::Prepared(prep) => {
+                                        if fg.verify_console_identity().is_err() {
+                                            let clear_op = || fg.commit_clipboard_offered_files(&[]);
+                                            match (&gate, &offer_epoch) {
+                                                (Some(gate), Some(token)) => {
+                                                    let _ = gate.with_epoch(token, clear_op);
+                                                }
+                                                _ => clear_op(),
+                                            }
+                                            return (files_cursor, LegacyOfferStep::Cancelled);
+                                        }
+                                        let commit_op = || {
+                                            let rollback =
+                                                prep.commit_whitelist_with_rollback(Some(&fg));
+                                            (prep.into_files(), rollback)
+                                        };
+                                        let committed = match (&gate, &offer_epoch) {
+                                            (Some(gate), Some(token)) => {
+                                                gate.with_epoch(token, commit_op)
+                                            }
+                                            _ => Some(commit_op()),
+                                        };
+                                        match committed {
+                                            Some((files, rollback)) => {
+                                                (cursor, LegacyOfferStep::Offered(files, rollback))
+                                            }
+                                            None => (files_cursor, LegacyOfferStep::Cancelled),
+                                        }
+                                    }
+                                    PreparedLegacyClipboardFilesOutcome::AllFiltered => {
+                                        let clear_op = || fg.commit_clipboard_offered_files(&[]);
+                                        let cleared = match (&gate, &offer_epoch) {
+                                            (Some(gate), Some(token)) => {
+                                                gate.with_epoch(token, clear_op)
+                                            }
+                                            _ => {
+                                                clear_op();
+                                                Some(())
+                                            }
+                                        };
+                                        match cleared {
+                                            Some(()) => (cursor, LegacyOfferStep::Empty),
+                                            None => (files_cursor, LegacyOfferStep::Cancelled),
+                                        }
+                                    }
+                                    PreparedLegacyClipboardFilesOutcome::Empty => {
+                                        (cursor, LegacyOfferStep::Empty)
+                                    }
+                                    PreparedLegacyClipboardFilesOutcome::RetryLater => {
+                                        (files_cursor, LegacyOfferStep::RetryLater)
+                                    }
+                                }
                             })
-                            .await
-                            {
-                                if epoch.as_ref().is_some_and(|token| token.is_cancelled()) { continue; }
-                                let offer_id = next_offer_id;
-                                next_offer_id = next_offer_id.saturating_add(1);
-                                if args
-                                    .webrtc_slot
-                                    .send_control_prefer_p2p(
-                                        &args.peer,
-                                        &ControlMessage::RemoteFilesOffered { offer_id, files },
-                                    )
-                                    .await
-                                    .is_err()
-                                {
-                                    tracing::warn!("Sending the host regular file offer failed; keep polling and retry on the next tick");
+                            .await;
+                            match join {
+                                Ok((cursor, LegacyOfferStep::Offered(files, rollback))) => {
+                                    if !host_clipboard_live(&args, epoch.as_ref(), true) {
+                                        args.file_guard.clear_clipboard_offered_files();
+                                        continue;
+                                    }
+                                    if args.clipboard.change_sequence() != seq_before {
+                                        rollback_file_guard_if_live(
+                                            &args.file_guard,
+                                            args.clip_gate.as_ref(),
+                                            epoch.as_ref(),
+                                            rollback,
+                                        );
+                                        continue;
+                                    }
+                                    let offer_id = next_offer_id;
+                                    next_offer_id = next_offer_id.saturating_add(1);
+                                    if args
+                                        .webrtc_slot
+                                        .send_control_prefer_p2p(
+                                            &args.peer,
+                                            &ControlMessage::RemoteFilesOffered { offer_id, files },
+                                        )
+                                        .await
+                                        .is_err()
+                                    {
+                                        rollback_file_guard_if_live(
+                                            &args.file_guard,
+                                            args.clip_gate.as_ref(),
+                                            epoch.as_ref(),
+                                            rollback,
+                                        );
+                                        tracing::warn!("Could not send the host's plain file offer; rolled back the candidate allowlist and will try again on the next tick");
+                                        continue;
+                                    }
+                                    crate::session_vclip_bridge::commit_file_offer_sent(
+                                        &mut last_files_seq,
+                                        &mut last_polled_seq,
+                                        &mut last_sent,
+                                        cursor,
+                                        seq_before,
+                                    );
                                     continue;
                                 }
-                                last_polled_seq = seq_before;
-                                continue;
+                                Ok((_, LegacyOfferStep::RetryLater | LegacyOfferStep::Cancelled)) => {
+                                    continue;
+                                }
+                                Ok((cursor, LegacyOfferStep::Empty)) => {
+                                    if !host_clipboard_live(&args, epoch.as_ref(), true)
+                                        || args.clipboard.change_sequence() != seq_before
+                                    {
+                                        continue;
+                                    }
+                                    last_files_seq = cursor;
+                                }
+                                Err(err) => {
+                                    tracing::warn!(%err, "The headless host's legacy clipboard file task ended abnormally; skipping this round");
+                                    continue;
+                                }
                             }
                         }
                     }
                     match args.clipboard.read().await {
                         Ok(Some(payload)) => {
-                            if epoch.as_ref().is_some_and(|token| token.is_cancelled()) { continue; }
-                            args.file_guard.clear_clipboard_offered_files();
-                            let _ = args.virtual_clip_shelf.clear_and_withdraw();
+                            if !host_clipboard_live(&args, epoch.as_ref(), false)
+                                || args.clipboard.change_sequence() != seq_before
+                            {
+                                continue;
+                            }
+                            let clear_files = || {
+                                args.file_guard.clear_clipboard_offered_files();
+                                let _ = args.virtual_clip_shelf.clear_and_withdraw();
+                            };
+                            if let (Some(gate), Some(token)) = (&args.clip_gate, &epoch) {
+                                if gate.with_epoch(token, clear_files).is_none() {
+                                    continue;
+                                }
+                            } else {
+                                clear_files();
+                            }
                             let mut hasher = blake3::Hasher::new();
                             match &payload {
                                 ClipboardPayload::Text(text) => {
@@ -364,6 +642,11 @@ pub(crate) fn spawn_clipboard_tx_task(args: ClipboardTxArgs) -> JoinHandle<()> {
                             last_polled_seq = seq_before;
                         }
                         Ok(None) => {
+                            if !host_clipboard_live(&args, epoch.as_ref(), false)
+                                || args.clipboard.change_sequence() != seq_before
+                            {
+                                continue;
+                            }
                             last_polled_seq = seq_before;
                         }
                         Err(_) => {}

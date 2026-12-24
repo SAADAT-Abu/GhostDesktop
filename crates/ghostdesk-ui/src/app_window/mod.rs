@@ -17,7 +17,7 @@ use gpui_kit::{
     Bounds, Context, FocusHandle, Pixels, RenderImage, ScrollHandle, Subscription, Task, Window,
 };
 
-use crate::{InputBridge, VideoFrameStore};
+use crate::{InputBridge, VideoFrameStore, WheelDeltaAccumulator};
 pub use bridge::{AppWindowInputEvent, StandaloneAppWindowBridge};
 pub use resize::ResizeSync;
 pub use state::*;
@@ -33,6 +33,7 @@ pub struct StandaloneAppWindowView {
     interaction: WindowInteraction,
     focus: FocusHandle,
     keyboard: InputBridge,
+    wheel_accumulator: WheelDeltaAccumulator,
     pressed: Vec<PressedMouse>,
     frames: VideoFrameStore,
     icon: Option<Arc<RenderImage>>,
@@ -115,6 +116,7 @@ impl StandaloneAppWindowView {
             interaction,
             focus,
             keyboard: InputBridge::new(),
+            wheel_accumulator: WheelDeltaAccumulator::new(),
             pressed: Vec::new(),
             frames: VideoFrameStore::default(),
             icon,
@@ -321,6 +323,7 @@ impl StandaloneAppWindowView {
 
     fn reset_input(&mut self) {
         self.keyboard = InputBridge::new();
+        self.wheel_accumulator.reset();
         self.pressed.clear();
     }
 

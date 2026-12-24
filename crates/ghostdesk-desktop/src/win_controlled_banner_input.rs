@@ -2,6 +2,9 @@
 
 use ghostdesk_application::ports::media::GHOSTDESK_INJECTED_EXTRA_INFO;
 
+use super::controlled_banner_avoidance::AvoidanceTracker;
+use super::controlled_banner_geometry::BannerScreenRect;
+
 pub(crate) const HT_CAPTION: u32 = 2;
 pub(crate) const MA_NOACTIVATE: isize = 3;
 pub(crate) const MA_NOACTIVATEANDEAT: isize = 4;
@@ -133,8 +136,10 @@ impl TaggedConsumptionSnapshot {
 pub(crate) struct BannerInputContext {
     pub cursor_screen: (i32, i32),
     pub window_origin: (i32, i32),
+    pub window_rect: Option<BannerScreenRect>,
     pub left_button_down: bool,
     pub has_capture: bool,
+    pub now_ms: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -144,6 +149,8 @@ pub(crate) struct BannerOutcome {
     pub set_capture: bool,
     pub release_capture: bool,
     pub move_window_to: Option<(i32, i32)>,
+    pub drag_committed: Option<(i32, i32)>,
+    pub request_avoidance: bool,
     pub clear_up_dispatch_state_after_forward: bool,
 }
 
@@ -163,6 +170,9 @@ struct LocalActionGrant {
 struct BannerDragSession {
     grab_offset_x: i32,
     grab_offset_y: i32,
+    start_origin: (i32, i32),
+    last_origin: (i32, i32),
+    moved: bool,
 }
 
 #[derive(Debug)]
@@ -172,6 +182,7 @@ pub(crate) struct BannerInputState {
     active_press: Option<LocalPressCycle>,
     action_authorization: Option<LocalActionGrant>,
     drag: Option<BannerDragSession>,
+    avoidance: AvoidanceTracker,
     tagged_consumption: TaggedConsumptionSnapshot,
     committed_capture_release_guard: bool,
 }
@@ -184,9 +195,33 @@ impl BannerInputState {
             active_press: None,
             action_authorization: None,
             drag: None,
+            avoidance: AvoidanceTracker::default(),
             tagged_consumption: TaggedConsumptionSnapshot::default(),
             committed_capture_release_guard: false,
         }
+    }
+
+    pub(crate) fn is_idle_for_avoidance(&self) -> bool {
+        self.active_press.is_none()
+            && self.drag.is_none()
+            && self.action_authorization.is_none()
+            && !self.committed_capture_release_guard
+    }
+
+    pub(crate) fn has_pending_avoidance(&self) -> bool {
+        self.avoidance.has_pending_request()
+    }
+
+    pub(crate) fn cancel_pending_avoidance(&mut self) {
+        self.avoidance.cancel_pending();
+    }
+
+    pub(crate) fn finish_avoidance_attempt(&mut self, now_ms: u64, from_rect: BannerScreenRect) {
+        self.avoidance.finish_attempt(now_ms, from_rect);
+    }
+
+    pub(crate) fn reset_avoidance(&mut self) {
+        self.avoidance.reset();
     }
 
     pub(crate) fn tagged_consumed_count(&self) -> u64 {
@@ -242,6 +277,18 @@ impl BannerInputState {
         self.action_authorization = None;
         self.drag = None;
         self.committed_capture_release_guard = false;
+        self.avoidance.cancel_pending();
+    }
+
+    fn commit_local_drag(&mut self, outcome: &mut BannerOutcome) {
+        if let Some(drag) = self.drag.take() {
+            outcome.consume = true;
+            outcome.release_capture = true;
+            if drag.moved {
+                outcome.drag_committed = Some(drag.last_origin);
+                self.avoidance.note_local_drag_committed();
+            }
+        }
     }
 
     fn begin_local_press(&mut self, button: BannerMouseButton) {
@@ -288,6 +335,7 @@ impl BannerInputState {
                     self.action_authorization = None;
                 } else {
                     self.drag = None;
+                    self.avoidance.cancel_pending();
                     self.begin_local_press(button);
                 }
             }
@@ -299,9 +347,7 @@ impl BannerInputState {
                     self.action_authorization = None;
                 } else if self.drag.is_some() {
                     if button == BannerMouseButton::Left {
-                        self.drag = None;
-                        outcome.consume = true;
-                        outcome.release_capture = true;
+                        self.commit_local_drag(&mut outcome);
                     }
                 } else if button == BannerMouseButton::Left
                     && let Some(press) = self.active_press.take()
@@ -318,15 +364,27 @@ impl BannerInputState {
             BannerInputEvent::ClientMove | BannerInputEvent::NonClientMove => {
                 if tagged {
                     outcome.consume = true;
+                    if self.is_idle_for_avoidance() && !ctx.has_capture {
+                        outcome.request_avoidance = self.avoidance.evaluate_tagged_move(
+                            ctx.cursor_screen,
+                            ctx.window_rect,
+                            ctx.now_ms,
+                        );
+                    }
                 } else if self.drag.is_some() && (!ctx.left_button_down || !ctx.has_capture) {
                     self.drag = None;
                     outcome.release_capture = ctx.has_capture;
-                } else if let Some(drag) = self.drag {
-                    outcome.consume = true;
-                    outcome.move_window_to = Some((
+                } else if let Some(drag) = self.drag.as_mut() {
+                    let target = (
                         ctx.cursor_screen.0 - drag.grab_offset_x,
                         ctx.cursor_screen.1 - drag.grab_offset_y,
-                    ));
+                    );
+                    drag.last_origin = target;
+                    if target != drag.start_origin {
+                        drag.moved = true;
+                    }
+                    outcome.consume = true;
+                    outcome.move_window_to = Some(target);
                 }
             }
             BannerInputEvent::ClientWheelVertical | BannerInputEvent::ClientWheelHorizontal => {
@@ -341,6 +399,7 @@ impl BannerInputState {
                     self.action_authorization = None;
                 } else {
                     self.drag = None;
+                    self.avoidance.cancel_pending();
                     if button == BannerMouseButton::Left && hit_test == HT_CAPTION {
                         self.action_authorization = None;
                         self.active_press = None;
@@ -348,6 +407,9 @@ impl BannerInputState {
                         self.drag = Some(BannerDragSession {
                             grab_offset_x: ctx.cursor_screen.0 - ctx.window_origin.0,
                             grab_offset_y: ctx.cursor_screen.1 - ctx.window_origin.1,
+                            start_origin: ctx.window_origin,
+                            last_origin: ctx.window_origin,
+                            moved: false,
                         });
                         outcome.consume = true;
                         outcome.set_capture = true;
@@ -361,9 +423,7 @@ impl BannerInputState {
                     self.active_press = None;
                     self.action_authorization = None;
                 } else if self.drag.is_some() && button == BannerMouseButton::Left {
-                    self.drag = None;
-                    outcome.consume = true;
-                    outcome.release_capture = true;
+                    self.commit_local_drag(&mut outcome);
                 }
             }
             BannerInputEvent::CancelMode | BannerInputEvent::KillFocus => {

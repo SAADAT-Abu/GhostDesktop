@@ -34,7 +34,7 @@ pub fn is_windows_interactive_desktop_session() -> bool {
 
 #[cfg(not(windows))]
 pub fn is_windows_interactive_desktop_session() -> bool {
-    true
+    false
 }
 
 #[cfg(windows)]
@@ -88,6 +88,7 @@ mod win_sta {
                 let spawned = std::thread::Builder::new()
                     .name("ghostdesk-host-vfile-ole-sta".to_owned())
                     .spawn(move || {
+                        let _ = ghostdesk_infrastructure::platform::win_session::sync_current_thread_to_active_input_desktop();
                         // SAFETY: The first `PeekMessageW` creates this thread's message queue so
                         // `PostThreadMessageW` can wake it.
                         unsafe {
@@ -125,6 +126,7 @@ mod win_sta {
                         if let Some((_, mut prev)) = active.take() {
                             let _ = prev.clear();
                         }
+                        let _ = ghostdesk_infrastructure::platform::win_session::sync_current_thread_to_active_input_desktop();
                         match place_virtual_files_on_clipboard(descriptors, source) {
                             Ok(session) => {
                                 let seq = session.clipboard_sequence_after_place();

@@ -9,9 +9,7 @@ use gpui_kit::{
 };
 
 use super::{AppWindowInputEvent, CanvasPressOutcome, StandaloneAppWindowView};
-use crate::{
-    ScaleMode, ThemeTokens, ViewportGeometry, map_mouse_button, map_scroll_delta_to_wheel,
-};
+use crate::{ScaleMode, ThemeTokens, ViewportGeometry, map_mouse_button};
 
 fn geometry(bounds: Bounds<Pixels>, resolution: (u32, u32), scale: f32) -> ViewportGeometry {
     ViewportGeometry::new_with_scale_factor(
@@ -139,19 +137,21 @@ pub(super) fn render(
             }
         }))
         .on_scroll(cx.listener(|view, event: &ScrollEvent, _, cx| {
-            if let Some(pos) = view.map(event.position)
-                && let Some(ReliableInputEvent::MouseWheel {
+            if let Some(pos) = view.map(event.position) {
+                let scale = view.interaction.bridge.wheel_system_scroll_scale();
+                if let Some(ReliableInputEvent::MouseWheel {
                     delta_x,
                     delta_y,
                     high_resolution,
-                }) = map_scroll_delta_to_wheel(event.delta)
-            {
-                view.interaction.send_input(AppWindowInputEvent::Wheel {
-                    pos,
-                    delta_x,
-                    delta_y,
-                    high_resolution,
-                });
+                }) = view.wheel_accumulator.push(event.delta, scale)
+                {
+                    view.interaction.send_input(AppWindowInputEvent::Wheel {
+                        pos,
+                        delta_x,
+                        delta_y,
+                        high_resolution,
+                    });
+                }
                 cx.stop_propagation();
             }
         }));

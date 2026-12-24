@@ -14,7 +14,7 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 const NS_NORMAL_WINDOW_LEVEL: isize = 0;
 const NS_FLOATING_WINDOW_LEVEL: isize = 3;
-const NS_WINDOW_SHARING_NONE: usize = 0;
+const NS_WINDOW_SHARING_READ_ONLY: usize = 1;
 const NS_COLLECTION_BEHAVIOR_OVERLAY: usize = (1 << 0) | (1 << 4) | (1 << 8);
 
 const MINI_WINDOW_WIDTH: f64 = 520.0;
@@ -52,6 +52,8 @@ fn saved_mac_mini_rects() -> &'static Mutex<HashMap<WindowRectKey, NsRect>> {
 
 #[link(name = "objc")]
 unsafe extern "C" {
+    #[link_name = "objc_getClass"]
+    fn objc_get_class(name: *const c_char) -> *mut c_void;
     #[link_name = "sel_registerName"]
     fn sel_register_name(name: *const c_char) -> *mut c_void;
     #[link_name = "objc_msgSend"]
@@ -309,9 +311,9 @@ pub(crate) fn restore_console_window(window: &gpui_kit::Window) -> bool {
     true
 }
 
-pub(crate) fn configure_controlled_banner(window: &gpui_kit::Window) {
+pub(crate) fn configure_controlled_banner(window: &gpui_kit::Window) -> bool {
     let Some(ns_win) = resolve_ns_window_from_gpui(window) else {
-        return;
+        return false;
     };
     // SAFETY: `ns_win` is the `NSWindow*` of the being-controlled banner; sets sharing, floating
     // level and Spaces behaviour.
@@ -326,8 +328,69 @@ pub(crate) fn configure_controlled_banner(window: &gpui_kit::Window) {
         let sel_level = sel_register_name(c"setLevel:".as_ptr());
         let sel_behavior = sel_register_name(c"setCollectionBehavior:".as_ptr());
 
-        msg_usize(ns_win, sel_sharing, NS_WINDOW_SHARING_NONE);
+        msg_usize(ns_win, sel_sharing, NS_WINDOW_SHARING_READ_ONLY);
         msg_isize(ns_win, sel_level, NS_FLOATING_WINDOW_LEVEL);
         msg_usize(ns_win, sel_behavior, NS_COLLECTION_BEHAVIOR_OVERLAY);
     }
+    true
+}
+
+pub(crate) fn position_controlled_banner_initial(window: &gpui_kit::Window) -> bool {
+    let Some(ns_win) = resolve_ns_window_from_gpui(window) else {
+        return false;
+    };
+    unsafe {
+        type Msg0Ptr = unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void;
+        type MsgSetFrame = unsafe extern "C" fn(*mut c_void, *mut c_void, NsRect, u8, u8);
+
+        let send_ptr = objc_msg_send as *const ();
+        let msg_ptr = mem::transmute::<*const (), Msg0Ptr>(send_ptr);
+        let msg_set_frame = mem::transmute::<*const (), MsgSetFrame>(send_ptr);
+
+        let sel_screen = sel_register_name(c"screen".as_ptr());
+        let mut screen = msg_ptr(ns_win, sel_screen);
+        if screen.is_null() {
+            let ns_screen_class = objc_get_class(c"NSScreen".as_ptr());
+            if !ns_screen_class.is_null() {
+                let sel_main_screen = sel_register_name(c"mainScreen".as_ptr());
+                screen = msg_ptr(ns_screen_class, sel_main_screen);
+            }
+        }
+        if screen.is_null() {
+            return false;
+        }
+
+        let visible = query_ns_rect(screen, c"visibleFrame");
+        let current_frame = query_ns_rect(ns_win, c"frame");
+        if !visible.origin.x.is_finite()
+            || !visible.origin.y.is_finite()
+            || !visible.size.width.is_finite()
+            || !visible.size.height.is_finite()
+            || !current_frame.size.width.is_finite()
+            || !current_frame.size.height.is_finite()
+            || visible.size.width <= 0.0
+            || visible.size.height <= 0.0
+            || current_frame.size.width <= 0.0
+            || current_frame.size.height <= 0.0
+        {
+            return false;
+        }
+
+        let (x, y) = crate::win_window_ops::compute_mac_banner_bottom_center_origin(
+            visible.origin.x,
+            visible.origin.y,
+            visible.size.width,
+            visible.size.height,
+            current_frame.size.width,
+            current_frame.size.height,
+            crate::win_window_ops::MAC_BANNER_BOTTOM_MARGIN_PT,
+        );
+        let target_frame = NsRect {
+            origin: NsPoint { x, y },
+            size: current_frame.size,
+        };
+        let sel_set_frame = sel_register_name(c"setFrame:display:animate:".as_ptr());
+        msg_set_frame(ns_win, sel_set_frame, target_frame, 1, 0);
+    }
+    true
 }

@@ -3,8 +3,7 @@
 use ghostdesk_application::{NormalizedCoord, ReliableInputEvent};
 use gpui_kit::ScrollDelta;
 
-pub const WHEEL_PIXELS_PER_NOTCH: f32 = 40.0;
-pub const WHEEL_MICRO_STEPS_PER_NOTCH: f32 = 120.0;
+pub use crate::wheel::{WHEEL_MICRO_STEPS_PER_NOTCH, WHEEL_PIXELS_PER_NOTCH};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum ScaleMode {

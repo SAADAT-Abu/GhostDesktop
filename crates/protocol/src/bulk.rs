@@ -141,6 +141,11 @@ pub enum FileTransferFrame {
         offset: u64,
         max_bytes: u64,
     },
+    AcceptWithPath {
+        transfer_id: TransferId,
+        resume_offset: u64,
+        resolved_path: String,
+    },
 }
 
 /// Multiplexed port mapping tunnel frames.

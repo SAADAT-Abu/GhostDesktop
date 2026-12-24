@@ -328,6 +328,7 @@ impl WebRtcSessionSlot {
         let primary_fallback = deps.primary_runner;
         let sub_fallback = deps.subordinate_runners;
         let host_deps = deps.host_deps;
+        let session_id = deps.session_id;
         let drop_resolver = deps.drop_target_resolver;
         let file_guard = deps.file_guard;
         let local_clip_shelf = deps.local_clip_shelf;
@@ -412,6 +413,7 @@ impl WebRtcSessionSlot {
                             rx: AsyncMutex::new(rx),
                             on_close: close_hook,
                         });
+                        let orch_webrtc = Arc::clone(&host_deps.orchestrator);
                         let bulk_ctx = BulkStreamTaskCtx {
                             file_transfer: Arc::clone(&host_deps.file_transfer),
                             download_dir: (host_deps.download_dir_resolver)(),
@@ -423,6 +425,13 @@ impl WebRtcSessionSlot {
                             local_clip_shelf: Some(Arc::clone(&local_clip_shelf)),
                             terminal_port: host_deps.terminal_port.clone(),
                             granted_mode,
+                            peer_supports_resolved_path: Some(Arc::new(move || {
+                                orch_webrtc
+                                    .peer_capabilities_ext(session_id)
+                                    .is_some_and(|c| {
+                                        c.supports(ghostdesk_protocol::FEAT_TRANSFER_RESOLVED_PATH)
+                                    })
+                            })),
                             cancel: cancel_in.child_token(),
                         };
                         tokio::spawn(async move {
@@ -451,6 +460,7 @@ impl WebRtcSessionSlot {
 
 pub(crate) struct WebRtcOfferDeps {
     pub peer: Arc<IrohPeerTransport>,
+    pub session_id: ghostdesk_domain::SessionId,
     pub host_deps: HostRuntimeDeps,
     pub drop_target_resolver: Option<crate::host_bulk::DropTargetDirResolver>,
     pub file_guard: Arc<HostFileAccessGuard>,

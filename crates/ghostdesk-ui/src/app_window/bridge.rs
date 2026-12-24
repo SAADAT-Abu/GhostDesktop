@@ -46,4 +46,7 @@ pub trait StandaloneAppWindowBridge: Send + Sync + 'static {
     fn select_candidate(&self, window_id: u64);
     fn cancel_launch(&self);
     fn detach_and_close(&self);
+    fn wheel_system_scroll_scale(&self) -> crate::WheelSystemScrollScale {
+        crate::WheelSystemScrollScale::identity()
+    }
 }

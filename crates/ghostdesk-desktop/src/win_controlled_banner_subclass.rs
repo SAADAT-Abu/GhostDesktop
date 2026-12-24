@@ -6,8 +6,10 @@ use super::controlled_banner_input::{
 };
 
 mod win32 {
+    use std::{sync::OnceLock, time::Instant};
+
     use windows_sys::Win32::{
-        Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
+        Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM},
         Graphics::Gdi::ClientToScreen,
         UI::{
             Input::KeyboardAndMouse::{
@@ -15,17 +17,17 @@ mod win32 {
             },
             Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
             WindowsAndMessaging::{
-                GetMessageExtraInfo, GetWindowRect, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
-                SetWindowPos, WA_INACTIVE, WM_ACTIVATE, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CHAR,
-                WM_DEADCHAR, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-                WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEACTIVATE,
-                WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_NCLBUTTONDBLCLK,
-                WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMBUTTONDBLCLK, WM_NCMBUTTONDOWN,
-                WM_NCMBUTTONUP, WM_NCMOUSEMOVE, WM_NCRBUTTONDBLCLK, WM_NCRBUTTONDOWN,
-                WM_NCRBUTTONUP, WM_NCXBUTTONDBLCLK, WM_NCXBUTTONDOWN, WM_NCXBUTTONUP,
-                WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSCHAR, WM_SYSDEADCHAR,
-                WM_SYSKEYDOWN, WM_SYSKEYUP, WM_UNICHAR, WM_XBUTTONDBLCLK, WM_XBUTTONDOWN,
-                WM_XBUTTONUP,
+                GetMessageExtraInfo, PostMessageW, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
+                SetWindowPos, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED,
+                WM_CHAR, WM_DEADCHAR, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDBLCLK,
+                WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP,
+                WM_MOUSEACTIVATE, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY,
+                WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMBUTTONDBLCLK,
+                WM_NCMBUTTONDOWN, WM_NCMBUTTONUP, WM_NCMOUSEMOVE, WM_NCRBUTTONDBLCLK,
+                WM_NCRBUTTONDOWN, WM_NCRBUTTONUP, WM_NCXBUTTONDBLCLK, WM_NCXBUTTONDOWN,
+                WM_NCXBUTTONUP, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSCHAR,
+                WM_SYSDEADCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_UNICHAR, WM_XBUTTONDBLCLK,
+                WM_XBUTTONDOWN, WM_XBUTTONUP,
             },
         },
     };
@@ -37,6 +39,12 @@ mod win32 {
 
     const SUBCLASS_ID: usize = 1;
     const MK_LBUTTON: u32 = 0x0001;
+    const WM_APP_BANNER_AVOIDANCE: u32 = WM_APP + 0x4E44;
+
+    fn monotonic_now_ms() -> u64 {
+        static START: OnceLock<Instant> = OnceLock::new();
+        START.get_or_init(Instant::now).elapsed().as_millis() as u64
+    }
 
     pub(crate) fn install_subclass(hwnd: HWND, generation: usize) -> bool {
         // SAFETY: The caller verified the HWND is live and ours; the subclass is installed on the
@@ -174,7 +182,20 @@ mod win32 {
         (low, high)
     }
 
-    fn message_context(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> BannerInputContext {
+    fn is_move_event(event: BannerInputEvent) -> bool {
+        matches!(
+            event,
+            BannerInputEvent::ClientMove | BannerInputEvent::NonClientMove
+        )
+    }
+
+    fn message_context(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+        origin: InputOrigin,
+    ) -> BannerInputContext {
         let (x, y) = signed_coord(lparam);
         let is_nonclient = matches!(msg, WM_NCMOUSEMOVE | WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK);
         let cursor_screen = if is_nonclient {
@@ -187,38 +208,39 @@ mod win32 {
             }
             (point.x, point.y)
         };
+        let window_rect = super::super::layout::query_window_rect(hwnd);
         let window_origin = if matches!(msg, WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK) {
-            let mut rect: RECT = unsafe { std::mem::zeroed() };
-            // SAFETY: hwnd is valid; reads the frame's top-left corner to compute the grab offset.
-            unsafe {
-                if GetWindowRect(hwnd, &mut rect) != 0 {
-                    (rect.left, rect.top)
-                } else {
-                    (0, 0)
-                }
-            }
+            window_rect.map(|r| (r.x, r.y)).unwrap_or((0, 0))
         } else {
             (0, 0)
         };
-        let left_button_down = match msg {
-            WM_MOUSEMOVE => (wparam & (MK_LBUTTON as usize)) != 0,
-            WM_NCMOUSEMOVE => {
-                // GetKeyState follows the queue state of the received message, including background windows.
-                unsafe { GetKeyState(VK_LBUTTON as i32) < 0 }
+        let left_button_down = if origin == InputOrigin::Untagged {
+            match msg {
+                WM_MOUSEMOVE => (wparam & (MK_LBUTTON as usize)) != 0,
+                // SAFETY: GetKeyState follows the queue state of the received message, including
+                // background windows.
+                WM_NCMOUSEMOVE => unsafe { GetKeyState(VK_LBUTTON as i32) < 0 },
+                _ => false,
             }
-            _ => false,
+        } else {
+            false
         };
         // SAFETY: hwnd is the valid window whose subclass message is being handled.
         let has_capture = unsafe { GetCapture() == hwnd };
         BannerInputContext {
             cursor_screen,
             window_origin,
+            window_rect,
             left_button_down,
             has_capture,
+            now_ms: monotonic_now_ms(),
         }
     }
 
-    fn needs_geometry(event: BannerInputEvent) -> bool {
+    fn needs_geometry(origin: InputOrigin, event: BannerInputEvent) -> bool {
+        if origin == InputOrigin::GhostdeskTagged {
+            return is_move_event(event);
+        }
         matches!(
             event,
             BannerInputEvent::NonClientDown { .. }
@@ -251,6 +273,12 @@ mod win32 {
             if outcome.release_capture && GetCapture() == hwnd {
                 let _ = ReleaseCapture();
             }
+            if outcome.request_avoidance {
+                let _ = PostMessageW(hwnd, WM_APP_BANNER_AVOIDANCE, generation, 0);
+            }
+        }
+        if let Some(fallback_origin) = outcome.drag_committed {
+            super::super::layout::notify_drag_committed(hwnd, generation, fallback_origin);
         }
     }
 
@@ -265,6 +293,12 @@ mod win32 {
         if subclass_id != SUBCLASS_ID {
             // SAFETY: Forwards to the next subclass/WndProc without holding the state lock.
             return unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
+        }
+        if msg == WM_APP_BANNER_AVOIDANCE {
+            if wparam == ref_data {
+                super::super::layout::execute_pending_avoidance(hwnd, ref_data, monotonic_now_ms());
+            }
+            return 0;
         }
         if msg == WM_NCDESTROY {
             let removed =
@@ -289,8 +323,8 @@ mod win32 {
         } else {
             InputOrigin::Untagged
         };
-        let ctx = if origin == InputOrigin::Untagged && needs_geometry(event) {
-            message_context(hwnd, msg, wparam, lparam)
+        let ctx = if needs_geometry(origin, event) {
+            message_context(hwnd, msg, wparam, lparam, origin)
         } else {
             BannerInputContext::default()
         };

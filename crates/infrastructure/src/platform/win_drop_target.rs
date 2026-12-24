@@ -29,6 +29,20 @@ pub fn normalized_drop_to_screen_point(
 }
 
 pub fn resolve_system_default_drop_dir(fallback_dir: &Path) -> PathBuf {
+    #[cfg(windows)]
+    if let Some(user_dirs) = crate::platform::win_session::resolve_active_console_user_known_dirs()
+    {
+        if let Some(desktop) = user_dirs.desktop
+            && desktop.is_dir()
+        {
+            return desktop;
+        }
+        if let Some(downloads) = user_dirs.downloads
+            && downloads.is_dir()
+        {
+            return downloads;
+        }
+    }
     if let Some(desktop) = dirs::desktop_dir()
         && desktop.is_dir()
     {
@@ -94,12 +108,19 @@ mod win_impl {
     }
 
     impl ComStaGuard {
-        fn enter() -> Self {
+        fn enter() -> Option<Self> {
+            use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
             // SAFETY: Runs on a dedicated blocking thread and calls `CoUninitialize` only if
             // `CoInitializeEx` succeeded.
             let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
-            Self {
-                should_uninit: hr.is_ok(),
+            if hr.is_ok() {
+                Some(Self {
+                    should_uninit: true,
+                })
+            } else if hr == RPC_E_CHANGED_MODE {
+                None
+            } else {
+                None
             }
         }
     }
@@ -115,6 +136,7 @@ mod win_impl {
     }
 
     pub(super) fn detect_windows_drop_dir(screen_x: i32, screen_y: i32) -> Option<PathBuf> {
+        let _ = crate::platform::win_session::sync_current_thread_to_active_input_desktop();
         let pt = POINT {
             x: screen_x,
             y: screen_y,
@@ -135,15 +157,29 @@ mod win_impl {
         let class_name = read_window_class_name(target_hwnd);
         if class_name.eq_ignore_ascii_case("Progman") || class_name.eq_ignore_ascii_case("WorkerW")
         {
+            if let Some(desktop) =
+                crate::platform::win_session::resolve_active_console_user_known_dirs()
+                    .and_then(|d| d.desktop)
+                    .filter(|p| p.is_dir())
+            {
+                return Some(desktop);
+            }
             return dirs::desktop_dir().filter(|p| p.is_dir());
         }
         if class_name.eq_ignore_ascii_case("CabinetWClass") {
             let raw_hwnd = target_hwnd.0 as usize;
-            return std::thread::Builder::new()
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            let _ = std::thread::Builder::new()
                 .name("ghostdesk-win-drop-sta".to_owned())
-                .spawn(move || query_explorer_window_folder(HWND(raw_hwnd as *mut _)))
+                .spawn(move || {
+                    let _ =
+                        crate::platform::win_session::sync_current_thread_to_active_input_desktop();
+                    let _ = tx.send(query_explorer_window_folder(HWND(raw_hwnd as *mut _)));
+                })
+                .ok()?;
+            return rx
+                .recv_timeout(std::time::Duration::from_millis(800))
                 .ok()
-                .and_then(|handle| handle.join().ok())
                 .flatten();
         }
         None
@@ -185,7 +221,7 @@ mod win_impl {
     }
 
     fn query_explorer_window_folder(explorer_hwnd: HWND) -> Option<PathBuf> {
-        let _com = ComStaGuard::enter();
+        let _com = ComStaGuard::enter()?;
         let active_tab = find_active_explorer_tab_hwnd(explorer_hwnd);
 
         // SAFETY: The STA is initialized; creates the system `ShellWindows` COM collection.
@@ -240,7 +276,7 @@ mod win_impl {
             if tab_matches {
                 return Some(path);
             }
-            if fallback_same_window.is_none() {
+            if active_tab.is_none() && fallback_same_window.is_none() {
                 fallback_same_window = Some(path);
             }
         }

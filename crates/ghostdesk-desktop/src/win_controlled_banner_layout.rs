@@ -2,94 +2,39 @@
 
 use std::{
     collections::HashMap,
-    sync::{Mutex, MutexGuard, OnceLock},
+    sync::{Arc, Mutex, MutexGuard, OnceLock},
 };
 
 use windows_sys::Win32::{
     Foundation::{HWND, POINT, RECT},
-    Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint},
+    Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
+        MonitorFromPoint, MonitorFromWindow,
+    },
     UI::{
         HiDpi::{GetDpiForSystem, GetDpiForWindow},
+        Input::KeyboardAndMouse::GetCapture,
         WindowsAndMessaging::{
-            GWL_EXSTYLE, GetWindowLongPtrW, HWND_TOPMOST, IsWindowVisible, SPI_GETWORKAREA,
-            SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-            SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-            SystemParametersInfoW, WDA_NONE, WS_EX_NOACTIVATE,
+            GWL_EXSTYLE, GetCursorPos, GetWindowLongPtrW, GetWindowRect, HWND_TOPMOST,
+            IsWindowVisible, SPI_GETWORKAREA, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
+            SWP_NOSIZE, SWP_NOZORDER, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos,
+            ShowWindow, SystemParametersInfoW, WDA_NONE, WS_EX_NOACTIVATE,
         },
     },
 };
 
+use crate::controlled_banner_prefs::ControlledBannerAnchor;
+
+pub(crate) use super::controlled_banner_geometry::{
+    BannerScreenRect, STANDARD_DPI, WorkAreaRect, compute_anchor_from_rect, compute_avoidance_rect,
+    compute_banner_rect_for_anchor, compute_banner_rect_for_observed_dpi, point_in_rect,
+};
 pub use super::controlled_banner_input::TaggedConsumptionSnapshot;
 use super::controlled_banner_input::{
     BannerInputContext, BannerInputEvent, BannerInputState, BannerOutcome, InputOrigin,
 };
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct BannerScreenRect {
-    pub x: i32,
-    pub y: i32,
-    pub width: i32,
-    pub height: i32,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct WorkAreaRect {
-    pub left: i32,
-    pub top: i32,
-    pub right: i32,
-    pub bottom: i32,
-}
-
-pub(crate) const BANNER_WIDTH_DIP: i32 = 388;
-pub(crate) const BANNER_HEIGHT_DIP: i32 = 44;
-pub(crate) const BANNER_BOTTOM_MARGIN_DIP: i32 = 16;
-const STANDARD_DPI: f64 = 96.0;
-
-pub(crate) fn compute_banner_rect_in_work_area(
-    work: WorkAreaRect,
-    dpi: u32,
-    width_dip: i32,
-    height_dip: i32,
-    margin_dip: i32,
-) -> BannerScreenRect {
-    let effective_dpi = if dpi == 0 { STANDARD_DPI as u32 } else { dpi };
-    let scale = f64::from(effective_dpi) / STANDARD_DPI;
-    let scale_dip = |dip: i32| ((f64::from(dip) * scale).round() as i64).max(0);
-    let desired_width = scale_dip(width_dip).max(1);
-    let desired_height = scale_dip(height_dip).max(1);
-    let margin = scale_dip(margin_dip);
-    let work_width = (i64::from(work.right) - i64::from(work.left)).max(1);
-    let work_height = (i64::from(work.bottom) - i64::from(work.top)).max(1);
-    let width = desired_width.min(work_width);
-    let height = desired_height.min(work_height);
-    let x = i64::from(work.left) + ((work_width - width) / 2).max(0);
-    let y = (i64::from(work.bottom) - margin - height).max(i64::from(work.top));
-    BannerScreenRect {
-        x: x as i32,
-        y: y as i32,
-        width: width as i32,
-        height: height as i32,
-    }
-}
-
-pub(crate) fn compute_banner_rect_for_observed_dpi(
-    work: WorkAreaRect,
-    initial_dpi: u32,
-    observed_dpi: u32,
-) -> BannerScreenRect {
-    let effective_dpi = if observed_dpi == 0 {
-        initial_dpi
-    } else {
-        observed_dpi
-    };
-    compute_banner_rect_in_work_area(
-        work,
-        effective_dpi,
-        BANNER_WIDTH_DIP,
-        BANNER_HEIGHT_DIP,
-        BANNER_BOTTOM_MARGIN_DIP,
-    )
-}
+pub(crate) type BannerAnchorCallback = Arc<dyn Fn(ControlledBannerAnchor) + Send + Sync>;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct ConfigurePlan {
@@ -97,12 +42,12 @@ pub(crate) struct ConfigurePlan {
     pub install_subclass: bool,
 }
 
-#[derive(Debug)]
 pub(crate) struct BannerWindowEntry {
     pub generation: usize,
     pub subclass_installed: bool,
     pub positioned: bool,
     pub input: BannerInputState,
+    pub on_anchor_committed: Option<BannerAnchorCallback>,
 }
 
 #[derive(Default)]
@@ -128,6 +73,7 @@ impl BannerLifecycleTable {
                 subclass_installed: false,
                 positioned: false,
                 input: BannerInputState::new(hwnd),
+                on_anchor_committed: None,
             },
         );
         ConfigurePlan {
@@ -161,6 +107,28 @@ impl BannerLifecycleTable {
 
     pub(crate) fn remove_window_any(&mut self, hwnd: isize) -> bool {
         self.entries.remove(&hwnd).is_some()
+    }
+
+    pub(crate) fn set_anchor_callback(
+        &mut self,
+        hwnd: isize,
+        callback: Option<BannerAnchorCallback>,
+    ) {
+        if let Some(entry) = self.entries.get_mut(&hwnd) {
+            entry.on_anchor_committed = callback;
+        }
+    }
+
+    pub(crate) fn clone_anchor_callback(
+        &self,
+        hwnd: isize,
+        generation: usize,
+    ) -> Option<BannerAnchorCallback> {
+        let entry = self.entries.get(&hwnd)?;
+        if entry.generation != generation {
+            return None;
+        }
+        entry.on_anchor_committed.clone()
     }
 
     pub(crate) fn tagged_consumed_count(&self, hwnd: isize) -> u64 {
@@ -205,6 +173,48 @@ impl BannerLifecycleTable {
             && entry.generation == generation
         {
             entry.input.clear_drag();
+        }
+    }
+
+    pub(crate) fn can_execute_pending_avoidance(&mut self, hwnd: isize, generation: usize) -> bool {
+        let Some(entry) = self.entries.get_mut(&hwnd) else {
+            return false;
+        };
+        if entry.generation != generation || !entry.input.has_pending_avoidance() {
+            return false;
+        }
+        if !entry.input.is_idle_for_avoidance() {
+            entry.input.cancel_pending_avoidance();
+            return false;
+        }
+        true
+    }
+
+    pub(crate) fn finish_avoidance_attempt(
+        &mut self,
+        hwnd: isize,
+        generation: usize,
+        now_ms: u64,
+        from_rect: BannerScreenRect,
+    ) {
+        if let Some(entry) = self.entries.get_mut(&hwnd)
+            && entry.generation == generation
+        {
+            entry.input.finish_avoidance_attempt(now_ms, from_rect);
+        }
+    }
+
+    pub(crate) fn cancel_pending_avoidance(&mut self, hwnd: isize, generation: usize) {
+        if let Some(entry) = self.entries.get_mut(&hwnd)
+            && entry.generation == generation
+        {
+            entry.input.cancel_pending_avoidance();
+        }
+    }
+
+    pub(crate) fn reset_avoidance(&mut self, hwnd: isize) {
+        if let Some(entry) = self.entries.get_mut(&hwnd) {
+            entry.input.reset_avoidance();
         }
     }
 
@@ -291,6 +301,38 @@ fn query_primary_work_area() -> Option<WorkAreaRect> {
     None
 }
 
+fn query_window_work_area(hwnd: HWND) -> Option<WorkAreaRect> {
+    unsafe {
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if !monitor.is_null() {
+            let mut info: MONITORINFO = std::mem::zeroed();
+            info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+            if GetMonitorInfoW(monitor, &mut info) != 0 {
+                return Some(WorkAreaRect {
+                    left: info.rcWork.left,
+                    top: info.rcWork.top,
+                    right: info.rcWork.right,
+                    bottom: info.rcWork.bottom,
+                });
+            }
+        }
+    }
+    query_primary_work_area()
+}
+
+pub(super) fn query_window_rect(hwnd: HWND) -> Option<BannerScreenRect> {
+    let mut rect: RECT = unsafe { std::mem::zeroed() };
+    if unsafe { GetWindowRect(hwnd, &mut rect) } == 0 {
+        return None;
+    }
+    Some(BannerScreenRect {
+        x: rect.left,
+        y: rect.top,
+        width: rect.right - rect.left,
+        height: rect.bottom - rect.top,
+    })
+}
+
 fn window_dpi(hwnd: HWND) -> u32 {
     // SAFETY: Read-only DPI query.
     unsafe {
@@ -320,6 +362,61 @@ fn set_banner_window_rect(hwnd: HWND, rect: BannerScreenRect) -> bool {
             SWP_NOZORDER | SWP_NOACTIVATE,
         ) != 0
     }
+}
+
+pub(super) fn notify_drag_committed(hwnd: HWND, generation: usize, fallback_origin: (i32, i32)) {
+    let callback = lock_states().clone_anchor_callback(hwnd as isize, generation);
+    let Some(callback) = callback else {
+        return;
+    };
+    let Some(work) = query_window_work_area(hwnd) else {
+        return;
+    };
+    let rect = query_window_rect(hwnd).unwrap_or(BannerScreenRect {
+        x: fallback_origin.0,
+        y: fallback_origin.1,
+        width: 0,
+        height: 0,
+    });
+    if rect.width <= 0 || rect.height <= 0 {
+        return;
+    }
+    let anchor = compute_anchor_from_rect(work, rect);
+    callback(anchor);
+}
+
+pub(super) fn execute_pending_avoidance(hwnd: HWND, generation: usize, now_ms: u64) {
+    let raw_hwnd = hwnd as isize;
+    if !lock_states().can_execute_pending_avoidance(raw_hwnd, generation) {
+        return;
+    }
+    if !unsafe { GetCapture() }.is_null() {
+        lock_states().cancel_pending_avoidance(raw_hwnd, generation);
+        return;
+    }
+    let Some(current_rect) = query_window_rect(hwnd) else {
+        lock_states().cancel_pending_avoidance(raw_hwnd, generation);
+        return;
+    };
+    let mut cursor: POINT = unsafe { std::mem::zeroed() };
+    if unsafe { GetCursorPos(&mut cursor) } == 0 {
+        lock_states().cancel_pending_avoidance(raw_hwnd, generation);
+        return;
+    }
+    let cursor_pt = (cursor.x, cursor.y);
+    if !point_in_rect(cursor_pt, current_rect) {
+        lock_states().cancel_pending_avoidance(raw_hwnd, generation);
+        return;
+    }
+    let Some(work) = query_window_work_area(hwnd) else {
+        lock_states().finish_avoidance_attempt(raw_hwnd, generation, now_ms, current_rect);
+        return;
+    };
+    let dpi = window_dpi(hwnd);
+    if let Some(target_rect) = compute_avoidance_rect(work, current_rect, cursor_pt, dpi) {
+        let _ = set_banner_window_rect(hwnd, target_rect);
+    }
+    lock_states().finish_avoidance_attempt(raw_hwnd, generation, now_ms, current_rect);
 }
 
 fn rollback_banner_window(raw_hwnd: isize, hwnd: HWND) {
@@ -373,6 +470,14 @@ pub fn configure_host_controlled_banner_native_window(raw_hwnd: isize) -> bool {
 }
 
 pub fn position_host_controlled_banner_initial(raw_hwnd: isize) -> bool {
+    position_host_controlled_banner_initial_with_prefs(raw_hwnd, false, None)
+}
+
+pub fn position_host_controlled_banner_initial_with_prefs(
+    raw_hwnd: isize,
+    collapsed: bool,
+    anchor: Option<ControlledBannerAnchor>,
+) -> bool {
     let Some(hwnd) = super::resolve_verified_own_raw_hwnd(raw_hwnd) else {
         return false;
     };
@@ -386,24 +491,58 @@ pub fn position_host_controlled_banner_initial(raw_hwnd: isize) -> bool {
         return false;
     };
     let initial_dpi = window_dpi(hwnd);
-    let first = compute_banner_rect_in_work_area(
-        work,
-        initial_dpi,
-        BANNER_WIDTH_DIP,
-        BANNER_HEIGHT_DIP,
-        BANNER_BOTTOM_MARGIN_DIP,
-    );
-    if !set_banner_window_rect(hwnd, first) {
-        tracing::warn!("Failed to place the being-controlled banner (SetWindowPos returned 0)");
+    let first = compute_banner_rect_for_anchor(work, initial_dpi, collapsed, anchor);
+    if query_window_rect(hwnd) != Some(first) && !set_banner_window_rect(hwnd, first) {
+        tracing::warn!(
+            "Could not place the capsule window the first time (SetWindowPos returned 0)"
+        );
         return false;
     }
     let observed_dpi = window_dpi(hwnd);
-    let final_rect = compute_banner_rect_for_observed_dpi(work, initial_dpi, observed_dpi);
+    let final_rect =
+        compute_banner_rect_for_observed_dpi(work, initial_dpi, observed_dpi, collapsed, anchor);
     if final_rect != first && !set_banner_window_rect(hwnd, final_rect) {
         tracing::warn!("The second placement for mixed DPI failed (SetWindowPos returned 0)");
         return false;
     }
     lock_states().mark_positioned(raw_hwnd);
+    true
+}
+
+pub fn apply_host_controlled_banner_layout(
+    raw_hwnd: isize,
+    collapsed: bool,
+    anchor: Option<ControlledBannerAnchor>,
+) -> bool {
+    let Some(hwnd) = super::resolve_verified_own_raw_hwnd(raw_hwnd) else {
+        return false;
+    };
+    let Some(work) = query_window_work_area(hwnd) else {
+        tracing::warn!(
+            "Could not read the monitor's work area, so the capsule size was not updated"
+        );
+        return false;
+    };
+    let initial_dpi = window_dpi(hwnd);
+    let first = compute_banner_rect_for_anchor(work, initial_dpi, collapsed, anchor);
+    if query_window_rect(hwnd) == Some(first) {
+        return true;
+    }
+    if !set_banner_window_rect(hwnd, first) {
+        tracing::warn!(
+            "Could not switch the capsule between compact and full layout (SetWindowPos returned 0)"
+        );
+        return false;
+    }
+    let observed_dpi = window_dpi(hwnd);
+    let final_rect =
+        compute_banner_rect_for_observed_dpi(work, initial_dpi, observed_dpi, collapsed, anchor);
+    if final_rect != first && !set_banner_window_rect(hwnd, final_rect) {
+        tracing::warn!(
+            "Could not adjust the capsule for mixed DPI after switching the layout (SetWindowPos returned 0)"
+        );
+        return false;
+    }
     true
 }
 
@@ -417,6 +556,17 @@ pub fn show_host_controlled_banner_no_activate(raw_hwnd: isize) -> bool {
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         IsWindowVisible(hwnd) != 0
     }
+}
+
+pub(crate) fn set_host_controlled_banner_anchor_callback(
+    raw_hwnd: isize,
+    callback: Option<BannerAnchorCallback>,
+) {
+    lock_states().set_anchor_callback(raw_hwnd, callback);
+}
+
+pub fn reset_host_controlled_banner_avoidance(raw_hwnd: isize) {
+    lock_states().reset_avoidance(raw_hwnd);
 }
 
 pub fn active_host_controlled_banner_local_press_generation(raw_hwnd: isize) -> Option<u64> {

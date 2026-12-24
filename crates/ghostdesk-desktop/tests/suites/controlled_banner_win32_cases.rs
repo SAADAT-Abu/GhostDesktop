@@ -462,3 +462,45 @@ fn invalid_handle_and_reconfigure_recovery_fail_closed() {
     drop(rebuilt);
     assert!(!is_host_controlled_banner_input_installed(rebuilt_raw));
 }
+
+#[test]
+fn apply_layout_toggles_standard_and_compact_without_drift_and_reset_is_safe() {
+    let _guard = WIN32_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let window = TestWindow::create(false, WS_EX_TOOLWINDOW | WS_EX_TOPMOST, 40, 50, 388, 44);
+    let hwnd = window.hwnd();
+    let raw = window.raw();
+    assert!(configure_host_controlled_banner_native_window(raw));
+    assert!(position_host_controlled_banner_initial(raw));
+    let initial = window_rect(hwnd);
+
+    assert!(apply_host_controlled_banner_layout(raw, true, None));
+    let compact = window_rect(hwnd);
+    let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
+    let scale = f64::from(dpi) / 96.0;
+    assert_eq!(compact.right - compact.left, (204.0 * scale).round() as i32);
+    assert_eq!(compact.bottom - compact.top, (32.0 * scale).round() as i32);
+
+    assert!(apply_host_controlled_banner_layout(raw, true, None));
+    let compact_again = window_rect(hwnd);
+    assert_eq!(
+        (
+            compact_again.left,
+            compact_again.top,
+            compact_again.right,
+            compact_again.bottom
+        ),
+        (compact.left, compact.top, compact.right, compact.bottom)
+    );
+
+    assert!(apply_host_controlled_banner_layout(raw, false, None));
+    let restored = window_rect(hwnd);
+    assert_eq!(
+        (restored.left, restored.top, restored.right, restored.bottom),
+        (initial.left, initial.top, initial.right, initial.bottom),
+        "expanding must return exactly to the original physical rectangle"
+    );
+
+    reset_host_controlled_banner_avoidance(raw);
+    assert!(!apply_host_controlled_banner_layout(0, true, None));
+    drop(window);
+}

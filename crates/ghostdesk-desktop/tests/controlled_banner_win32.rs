@@ -10,10 +10,11 @@ use std::{
 
 use ghostdesk_application::ports::media::GHOSTDESK_INJECTED_EXTRA_INFO;
 use ghostdesk_desktop::win_window_ops::{
-    configure_host_controlled_banner_native_window, host_controlled_banner_tagged_consumed_count,
+    apply_host_controlled_banner_layout, configure_host_controlled_banner_native_window,
+    host_controlled_banner_tagged_consumed_count,
     host_controlled_banner_tagged_consumption_snapshot, is_host_controlled_banner_input_installed,
-    position_host_controlled_banner_initial, show_host_controlled_banner_no_activate,
-    take_host_controlled_banner_action_authorization,
+    position_host_controlled_banner_initial, reset_host_controlled_banner_avoidance,
+    show_host_controlled_banner_no_activate, take_host_controlled_banner_action_authorization,
 };
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
@@ -223,7 +224,7 @@ fn expected_initial_rect(hwnd: HWND) -> RECT {
         assert!(GetMonitorInfoW(monitor, &mut info) != 0);
         let dpi = GetDpiForWindow(hwnd).max(96);
         let scale = f64::from(dpi) / 96.0;
-        let width = (388.0 * scale).round() as i32;
+        let width = (f64::from(ghostdesk_ui::BANNER_WIDTH_DIP) * scale).round() as i32;
         let height = (44.0 * scale).round() as i32;
         let margin = (16.0 * scale).round() as i32;
         let work_width = info.rcWork.right - info.rcWork.left;

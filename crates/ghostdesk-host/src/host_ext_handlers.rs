@@ -330,6 +330,7 @@ impl WebRtcSessionSlot {
         let virtual_clip_shelf = deps.virtual_clip_shelf;
         let granted_mode = deps.granted_mode;
         let peer_bulk = deps.peer;
+        let session_id = deps.session_id;
 
         tokio::spawn(async move {
             loop {
@@ -410,6 +411,7 @@ impl WebRtcSessionSlot {
                             rx: AsyncMutex::new(rx),
                             on_close: close_hook,
                         });
+                        let orch_webrtc = Arc::clone(&host_deps.orchestrator);
                         let bulk_deps = BulkRxDeps {
                             peer: Arc::clone(&peer_bulk),
                             file_transfer: Arc::clone(&host_deps.file_transfer),
@@ -420,6 +422,13 @@ impl WebRtcSessionSlot {
                             granted_mode,
                             allow_file_transfer: host_deps.allow_file_transfer,
                             screen_only: host_deps.screen_only,
+                            peer_supports_resolved_path: Some(Arc::new(move || {
+                                orch_webrtc
+                                    .peer_capabilities_ext(session_id)
+                                    .is_some_and(|c| {
+                                        c.supports(ghostdesk_protocol::FEAT_TRANSFER_RESOLVED_PATH)
+                                    })
+                            })),
                             cancel: cancel_in.child_token(),
                         };
                         tokio::spawn(async move {
@@ -450,6 +459,7 @@ impl WebRtcSessionSlot {
 
 pub(crate) struct WebRtcOfferDeps {
     pub peer: Arc<IrohPeerTransport>,
+    pub session_id: ghostdesk_domain::SessionId,
     pub host_deps: SessionPumpDeps,
     pub file_guard: Arc<HostFileAccessGuard>,
     pub virtual_clip_shelf: Arc<VirtualClipboardShelf>,

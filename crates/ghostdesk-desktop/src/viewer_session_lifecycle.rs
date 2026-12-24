@@ -20,7 +20,8 @@ use crate::{
 fn viewer_capabilities_ext() -> PeerCapabilitiesExtInfo {
     PeerCapabilitiesExtInfo {
         feature_bits: ghostdesk_protocol::KNOWN_FEATURE_BITS
-            | ghostdesk_protocol::FEAT_CURSOR_PRESENTATION,
+            | ghostdesk_protocol::FEAT_CURSOR_PRESENTATION
+            | ghostdesk_protocol::FEAT_TRANSFER_RESOLVED_PATH,
         hw_encode: false,
         capture_backend: String::new(),
     }

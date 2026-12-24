@@ -3,7 +3,10 @@
 use std::{cell::RefCell, rc::Rc, sync::Arc, time::Duration};
 
 use ghostdesk_ui::controlled_banner::HostBannerLocalActionGuard;
-use ghostdesk_ui::{ActiveThemePreferences, HostControlledBannerView};
+use ghostdesk_ui::{
+    ActiveThemePreferences, BANNER_EDGE_MARGIN_DIP, HostControlledBannerOptions,
+    HostControlledBannerView, banner_logical_size_dip,
+};
 use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, Bounds, Pixels, TitlebarOptions, WeakEntity,
     WindowBounds, WindowDecorations, WindowKind, WindowOptions, px, size,
@@ -11,10 +14,15 @@ use gpui_kit::{
 use tracing::warn;
 
 use super::WindowRegistry;
+#[cfg(any(windows, target_os = "macos"))]
+use crate::win_window_ops::position_host_controlled_banner_window_initial;
 #[cfg(windows)]
 use crate::win_window_ops::{
-    active_host_controlled_banner_local_press_generation, controlled_banner_window_hwnd,
-    position_host_controlled_banner_window_initial, show_host_controlled_banner_window_no_activate,
+    active_host_controlled_banner_local_press_generation,
+    apply_host_controlled_banner_window_layout, controlled_banner_window_hwnd,
+    reset_host_controlled_banner_window_avoidance,
+    set_host_controlled_banner_window_anchor_callback,
+    show_host_controlled_banner_window_no_activate,
     take_host_controlled_banner_action_authorization_for_generation,
 };
 use crate::{
@@ -22,19 +30,24 @@ use crate::{
     win_window_ops::configure_host_controlled_banner_window,
 };
 
-const BANNER_WIDTH: f32 = 388.0;
-const BANNER_HEIGHT: f32 = 44.0;
 /// Space the toolkit reserves on each side of a self-decorated Linux window: a 20px shadow
-/// plus a 1px border. Without adding it back, the 44px banner shrinks to a thin line.
+/// plus a 1px border. Without adding it back, the banner shrinks to a thin line.
 const BANNER_FRAME_INSET: f32 = if cfg!(target_os = "linux") { 21.0 } else { 0.0 };
-const BANNER_WINDOW_WIDTH: f32 = BANNER_WIDTH + 2.0 * BANNER_FRAME_INSET;
-const BANNER_WINDOW_HEIGHT: f32 = BANNER_HEIGHT + 2.0 * BANNER_FRAME_INSET;
+
+/// Outer window size, including the frame that Linux draws inside the window.
+fn banner_window_size(collapsed: bool) -> (f32, f32) {
+    let (width, height) = banner_logical_size_dip(collapsed);
+    (
+        width as f32 + 2.0 * BANNER_FRAME_INSET,
+        height as f32 + 2.0 * BANNER_FRAME_INSET,
+    )
+}
+
 #[cfg(target_os = "macos")]
 const BANNER_TOP_MARGIN: f32 = 48.0;
 #[cfg(not(target_os = "macos"))]
 const BANNER_TOP_MARGIN: f32 = 18.0;
 const BANNER_RIGHT_BIAS: f32 = 120.0;
-const BANNER_EDGE_MARGIN: f32 = 16.0;
 
 #[cfg(windows)]
 struct WindowsBannerLocalActionGuard {
@@ -135,6 +148,49 @@ pub(super) fn sync_existing_banner_slot<S: ControlledBannerSlot>(
     }
 }
 
+pub(super) fn set_controlled_banner_collapsed(
+    desktop_runtime: Arc<DesktopRuntime>,
+    registry: &Rc<RefCell<WindowRegistry>>,
+    collapsed: bool,
+    cx: &mut App,
+) {
+    let existing = registry.borrow().controlled_banner.clone();
+    let Some((handle, weak_banner)) = existing else {
+        desktop_runtime.save_controlled_banner_collapsed_async(collapsed);
+        return;
+    };
+    #[cfg(windows)]
+    let anchor = desktop_runtime.banner_prefs.snapshot().anchor;
+    let applied = handle
+        .update(cx, |_, window, cx| {
+            #[cfg(windows)]
+            let ok = {
+                let ok = apply_host_controlled_banner_window_layout(window, collapsed, anchor);
+                if ok {
+                    window.bounds_changed(cx);
+                }
+                ok
+            };
+            #[cfg(not(windows))]
+            let ok = {
+                let (width, height) = banner_window_size(collapsed);
+                window.resize(size(px(width), px(height)));
+                true
+            };
+            let _ = weak_banner.update(cx, |view, cx| {
+                let target = if ok { collapsed } else { !collapsed };
+                view.set_collapsed(target, cx);
+            });
+            ok
+        })
+        .unwrap_or(false);
+    if applied {
+        desktop_runtime.save_controlled_banner_collapsed_async(collapsed);
+    } else {
+        warn!("Could not apply the capsule's compact or full layout; restored the previous state");
+    }
+}
+
 pub(super) fn sync_incoming_host_banner(
     desktop_runtime: Arc<DesktopRuntime>,
     registry: &Rc<RefCell<WindowRegistry>>,
@@ -150,7 +206,11 @@ pub(super) fn sync_incoming_host_banner(
     if controllers.is_empty() {
         let existing = registry.borrow_mut().controlled_banner.take();
         if let Some((handle, _)) = existing {
-            let _ = handle.update(cx, |_, window, _| window.remove_window());
+            let _ = handle.update(cx, |_, window, _| {
+                #[cfg(windows)]
+                reset_host_controlled_banner_window_avoidance(window);
+                window.remove_window();
+            });
         }
         return;
     }
@@ -176,7 +236,11 @@ pub(super) fn sync_incoming_host_banner(
         return;
     }
 
-    let bounds = compute_banner_bounds(cx);
+    let banner_prefs = desktop_runtime.banner_prefs.snapshot();
+    let initial_collapsed = banner_prefs.collapsed;
+    #[cfg(any(windows, target_os = "macos"))]
+    let initial_anchor = banner_prefs.anchor;
+    let bounds = compute_banner_bounds(cx, initial_collapsed);
     let settings = desktop_runtime.cached_settings();
     let theme_prefs = ActiveThemePreferences {
         preference: settings.theme,
@@ -188,8 +252,13 @@ pub(super) fn sync_incoming_host_banner(
     let on_expand: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
         let _ = on_expand_tx.send(WindowCommand::OpenBeingControlledConsole);
     });
+    let toggle_tx = expand_tx.clone();
+    let on_toggle_collapse: Arc<dyn Fn(bool) + Send + Sync> = Arc::new(move |collapsed| {
+        let _ = toggle_tx.send(WindowCommand::SetControlledBannerCollapsed { collapsed });
+    });
     let failure_tx = expand_tx.clone();
 
+    let (min_width, min_height) = banner_window_size(true);
     let window_options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         titlebar: (!cfg!(target_os = "macos")).then(|| TitlebarOptions {
@@ -207,7 +276,7 @@ pub(super) fn sync_incoming_host_banner(
         is_movable: true,
         is_resizable: false,
         is_minimizable: false,
-        window_min_size: Some(size(px(BANNER_WINDOW_WIDTH), px(BANNER_WINDOW_HEIGHT))),
+        window_min_size: Some(size(px(min_width), px(min_height))),
         window_decorations: Some(WindowDecorations::Client),
         app_id: Some(super::LINUX_APP_ID.to_owned()),
         app_owns_titlebar_drag: cfg!(target_os = "macos"),
@@ -215,20 +284,33 @@ pub(super) fn sync_incoming_host_banner(
     };
 
     let rt_tick = Arc::clone(&desktop_runtime);
+    #[cfg(windows)]
+    let rt_anchor = Arc::clone(&desktop_runtime);
     let reg_tick = Rc::clone(registry);
     let reg_release = Rc::clone(registry);
 
     match gpui_kit::open_window(window_options, cx, move |window, cx| {
         let target_handle = window.window_handle();
         let configured = configure_host_controlled_banner_window(window);
-        #[cfg(windows)]
-        let positioned = configured && position_host_controlled_banner_window_initial(window);
-        #[cfg(not(windows))]
+        #[cfg(any(windows, target_os = "macos"))]
+        let positioned = configured
+            && position_host_controlled_banner_window_initial(
+                window,
+                initial_collapsed,
+                initial_anchor,
+            );
+        #[cfg(not(any(windows, target_os = "macos")))]
         let positioned = true;
         let ready = configured && positioned;
         #[cfg(windows)]
         if ready {
             window.bounds_changed(cx);
+            set_host_controlled_banner_window_anchor_callback(
+                window,
+                Some(Arc::new(move |anchor| {
+                    rt_anchor.save_controlled_banner_anchor_async(anchor);
+                })),
+            );
         }
         #[cfg(windows)]
         let local_action_guard: Option<Arc<dyn HostBannerLocalActionGuard>> =
@@ -241,9 +323,13 @@ pub(super) fn sync_incoming_host_banner(
         let entity = cx.new(|cx| {
             HostControlledBannerView::new(
                 bridge,
-                on_expand,
-                theme_prefs,
-                local_action_guard,
+                HostControlledBannerOptions {
+                    on_expand_console: on_expand,
+                    on_toggle_collapse,
+                    initial_collapsed,
+                    theme_prefs,
+                    local_action_guard,
+                },
                 window,
                 cx,
             )
@@ -321,18 +407,15 @@ pub(super) fn sync_incoming_host_banner(
     }
 }
 
-fn compute_banner_bounds(cx: &App) -> Bounds<Pixels> {
-    let mut bounds = Bounds::centered(
-        None,
-        size(px(BANNER_WINDOW_WIDTH), px(BANNER_WINDOW_HEIGHT)),
-        cx,
-    );
+fn compute_banner_bounds(cx: &App, collapsed: bool) -> Bounds<Pixels> {
+    let (width, height) = banner_window_size(collapsed);
+    let edge = BANNER_EDGE_MARGIN_DIP as f32;
+    let mut bounds = Bounds::centered(None, size(px(width), px(height)), cx);
     if let Some(display) = cx.primary_display() {
         let db = display.bounds();
         bounds.origin.y = db.origin.y + px(BANNER_TOP_MARGIN);
-        let min_x = db.origin.x + px(BANNER_EDGE_MARGIN);
-        let max_x =
-            (db.origin.x + db.size.width - px(BANNER_WINDOW_WIDTH + BANNER_EDGE_MARGIN)).max(min_x);
+        let min_x = db.origin.x + px(edge);
+        let max_x = (db.origin.x + db.size.width - px(width + edge)).max(min_x);
         bounds.origin.x = (bounds.origin.x + px(BANNER_RIGHT_BIAS)).clamp(min_x, max_x);
     } else {
         bounds.origin.y = px(BANNER_TOP_MARGIN);

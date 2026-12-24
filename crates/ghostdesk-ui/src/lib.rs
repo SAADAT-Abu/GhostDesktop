@@ -12,6 +12,7 @@ pub mod link_diagnostics_panel;
 pub mod session;
 pub mod terminal;
 pub mod theme;
+pub mod wheel;
 pub(crate) mod window_drag;
 
 pub use app_window::{
@@ -42,7 +43,11 @@ pub use console::{
     settings_view::SettingsTab,
     update_panel::UpdatePanelUiState,
 };
-pub use controlled_banner::{HostControlledBannerView, format_duration_hms};
+pub use controlled_banner::{
+    BANNER_COMPACT_HEIGHT_DIP, BANNER_COMPACT_WIDTH_DIP, BANNER_EDGE_MARGIN_DIP, BANNER_HEIGHT_DIP,
+    BANNER_WIDTH_DIP, HostControlledBannerOptions, HostControlledBannerView,
+    banner_logical_size_dip, format_duration_hms,
+};
 pub use file_transfer::FileTransferView;
 pub use session::{
     HostAudioSwitchGate, RemoteSessionView,
@@ -83,6 +88,10 @@ pub use theme::{
         control_center_right_offset_px, session_topbar_budget, titlebar_layout_budget,
     },
     window_controls::{register_window_should_close, request_window_close},
+};
+pub use wheel::{
+    DEFAULT_SYSTEM_SCROLL_LINES, WHEEL_SEQUENCE_RESET_TIMEOUT, WheelAxisScale,
+    WheelDeltaAccumulator, WheelSystemScrollScale,
 };
 pub(crate) fn is_ime_composing<T: 'static>(
     input: &gpui_kit::Entity<gpui_kit::component::input::InputState>,

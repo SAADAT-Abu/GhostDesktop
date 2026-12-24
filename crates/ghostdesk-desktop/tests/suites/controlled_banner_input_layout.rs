@@ -35,36 +35,36 @@ fn work_area_bottom_center_position_scales_all_dpis_taskbars_and_tiny_screens() 
         (
             96,
             BannerScreenRect {
-                x: 766,
+                x: 740,
                 y: 980,
-                width: 388,
+                width: 440,
                 height: 44,
             },
         ),
         (
             120,
             BannerScreenRect {
-                x: 717,
+                x: 685,
                 y: 965,
-                width: 485,
+                width: 550,
                 height: 55,
             },
         ),
         (
             144,
             BannerScreenRect {
-                x: 669,
+                x: 630,
                 y: 950,
-                width: 582,
+                width: 660,
                 height: 66,
             },
         ),
         (
             192,
             BannerScreenRect {
-                x: 572,
+                x: 520,
                 y: 920,
-                width: 776,
+                width: 880,
                 height: 88,
             },
         ),
@@ -194,15 +194,15 @@ fn mixed_dpi_convergence_recomputes_rect_after_monitor_change() {
         right: 1920,
         bottom: 1040,
     };
-    let first = compute_banner_rect_in_work_area(work, 96, 388, 44, 16);
+    let first = compute_banner_rect_in_work_area(work, 96, BANNER_WIDTH_DIP, 44, 16);
     let converged = compute_banner_rect_for_observed_dpi(work, 96, 144, false, None);
-    assert_eq!(first.width, 388);
+    assert_eq!(first.width, BANNER_WIDTH_DIP);
     assert_eq!(first.height, 44);
-    assert_eq!(converged.width, 582);
+    assert_eq!(converged.width, 660);
     assert_eq!(converged.height, 66);
     assert_eq!(
         converged,
-        compute_banner_rect_in_work_area(work, 144, 388, 44, 16),
+        compute_banner_rect_in_work_area(work, 144, BANNER_WIDTH_DIP, 44, 16),
         "second convergence pass must use the new DPI observed after move"
     );
     assert_ne!(converged, first);
@@ -210,7 +210,7 @@ fn mixed_dpi_convergence_recomputes_rect_after_monitor_change() {
     let same_dpi = compute_banner_rect_for_observed_dpi(work, 120, 120, false, None);
     assert_eq!(
         same_dpi,
-        compute_banner_rect_in_work_area(work, 120, 388, 44, 16),
+        compute_banner_rect_in_work_area(work, 120, BANNER_WIDTH_DIP, 44, 16),
         "both passes must produce identical results when DPI has not changed"
     );
     let fallback = compute_banner_rect_for_observed_dpi(work, 96, 0, false, None);

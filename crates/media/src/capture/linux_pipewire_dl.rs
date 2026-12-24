@@ -49,7 +49,9 @@ const SPA_TYPE_FRACTION: u32 = 11;
 const SPA_TYPE_OBJECT: u32 = 15;
 const SPA_TYPE_CHOICE: u32 = 19;
 
-const SPA_CHOICE_RANGE: u32 = 2;
+// `enum spa_choice_type`: None = 0, Range = 1, Step = 2, Enum = 3. A range sent as `Step` lacks its
+// fourth value, and PipeWire then refuses the whole format ("no more input formats").
+const SPA_CHOICE_RANGE: u32 = 1;
 const SPA_CHOICE_ENUM: u32 = 3;
 
 const SPA_TYPE_OBJECT_FORMAT: u32 = 0x40003;
@@ -74,7 +76,8 @@ const SPA_VIDEO_FORMAT_BGRX: u32 = 8;
 const SPA_VIDEO_FORMAT_RGBA: u32 = 11;
 const SPA_VIDEO_FORMAT_BGRA: u32 = 12;
 
-const SPA_PARAM_BUFFERS_DATA_TYPE: u32 = 5;
+// `enum spa_param_buffers`: 5 is the alignment, 6 the accepted memory types.
+const SPA_PARAM_BUFFERS_DATA_TYPE: u32 = 6;
 const SPA_DATA_MEM_PTR: u32 = 1;
 const SPA_DATA_MEM_FD: u32 = 2;
 const SPA_CHUNK_FLAG_CORRUPTED: i32 = 1;
@@ -1188,3 +1191,7 @@ fn now_unix_micros() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_micros() as u64)
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/pipewire_format_pods.rs"]
+mod tests;

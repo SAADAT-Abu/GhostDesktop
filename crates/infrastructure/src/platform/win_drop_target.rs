@@ -109,7 +109,6 @@ mod win_impl {
 
     impl ComStaGuard {
         fn enter() -> Option<Self> {
-            use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
             // SAFETY: Runs on a dedicated blocking thread and calls `CoUninitialize` only if
             // `CoInitializeEx` succeeded.
             let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
@@ -117,9 +116,9 @@ mod win_impl {
                 Some(Self {
                     should_uninit: true,
                 })
-            } else if hr == RPC_E_CHANGED_MODE {
-                None
             } else {
+                // This includes `RPC_E_CHANGED_MODE`: the thread already uses another COM mode, and
+                // that initialization is not ours to undo.
                 None
             }
         }

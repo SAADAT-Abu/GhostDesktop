@@ -109,10 +109,10 @@ struct OwnedHandle(windows::Win32::Foundation::HANDLE);
 
 impl Drop for OwnedHandle {
     fn drop(&mut self) {
-        if !self.0.is_invalid() {
-            if let Err(err) = unsafe { windows::Win32::Foundation::CloseHandle(self.0) } {
-                tracing::warn!(error = %err, "Could not close a clipboard probe handle");
-            }
+        if !self.0.is_invalid()
+            && let Err(err) = unsafe { windows::Win32::Foundation::CloseHandle(self.0) }
+        {
+            tracing::warn!(error = %err, "Could not close a clipboard probe handle");
         }
     }
 }

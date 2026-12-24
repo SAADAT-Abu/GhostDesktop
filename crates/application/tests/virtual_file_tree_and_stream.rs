@@ -539,6 +539,132 @@ async fn cancelling_a_blocked_request_does_not_append_a_cancel_frame() {
     );
 }
 
+#[test]
+fn revoke_offer_removes_only_target_candidate_and_preserves_historical_offer() {
+    let tmp = ScopedTempDir::new("revoke");
+    let file_a = tmp.path().join("alpha.bin");
+    let file_b = tmp.path().join("bravo.bin");
+    fs::write(&file_a, b"alpha-data").expect("write alpha");
+    fs::write(&file_b, b"bravo-data").expect("write bravo");
+
+    let shelf = VirtualClipboardShelf::new();
+    let snap_a = shelf.offer_paths(std::slice::from_ref(&file_a));
+    assert!(
+        shelf
+            .authorize_stream_source(&file_a.to_string_lossy())
+            .is_ok()
+    );
+
+    let snap_b = shelf.offer_paths(std::slice::from_ref(&file_b));
+    assert_ne!(snap_a.offer_id, snap_b.offer_id);
+    assert!(shelf.revoke_offer(snap_b.offer_id));
+    assert!(!shelf.revoke_offer(snap_b.offer_id));
+    assert!(!shelf.revoke_offer(0));
+    assert!(
+        shelf
+            .authorize_stream_source(&file_b.to_string_lossy())
+            .is_err(),
+        "the withdrawn candidate B must no longer authorize streaming"
+    );
+    assert!(
+        shelf
+            .authorize_stream_source(&file_a.to_string_lossy())
+            .is_ok(),
+        "withdrawing candidate B must not clear the older snapshot A that is still being read"
+    );
+
+    for idx in 0..6 {
+        let retry_path = tmp.path().join(format!("retry_{idx}.bin"));
+        fs::write(&retry_path, format!("retry-{idx}")).expect("write retry");
+        let candidate = shelf.offer_paths(std::slice::from_ref(&retry_path));
+        assert!(shelf.revoke_offer(candidate.offer_id));
+        assert!(
+            shelf
+                .authorize_stream_source(&retry_path.to_string_lossy())
+                .is_err()
+        );
+        assert!(
+            shelf
+                .authorize_stream_source(&file_a.to_string_lossy())
+                .is_ok(),
+            "older snapshot A must stay on the shelf after withdrawal number {idx}"
+        );
+    }
+}
+
+#[test]
+fn shelf_pending_zone_preserves_full_committed_slots_and_blocks_resurrection() {
+    let tmp = ScopedTempDir::new("dual_zone");
+    let make_file = |name: &str| {
+        let path = tmp.path().join(name);
+        fs::write(&path, format!("data-{name}")).expect("write test file");
+        path
+    };
+    let [a, b, c, d, e, e2, f, g] = [
+        make_file("a.bin"),
+        make_file("b.bin"),
+        make_file("c.bin"),
+        make_file("d.bin"),
+        make_file("e.bin"),
+        make_file("e2.bin"),
+        make_file("f.bin"),
+        make_file("g.bin"),
+    ];
+    let shelf = VirtualClipboardShelf::new();
+    for path in [&a, &b, &c, &d] {
+        let _ = shelf.offer_paths(std::slice::from_ref(path));
+    }
+    let assert_all_ok = |paths: &[&Path], label: &str| {
+        for p in paths {
+            assert!(
+                shelf.authorize_stream_source(&p.to_string_lossy()).is_ok(),
+                "{label}: expected {} to still authorize streaming",
+                p.display()
+            );
+        }
+    };
+    assert_all_ok(&[&a, &b, &c, &d], "all 4 slots filled at the start");
+
+    let snap_e = shelf.commit_prepared_offer(shelf.prepare_offer_paths(std::slice::from_ref(&e)));
+    assert!(shelf.revoke_offer(snap_e.offer_id));
+    assert!(!shelf.confirm_offer(snap_e.offer_id));
+    assert!(shelf.authorize_stream_source(&e.to_string_lossy()).is_err());
+    assert_all_ok(&[&a, &b, &c, &d], "after withdrawing candidate E");
+
+    let snap_g = shelf.commit_prepared_offer(shelf.prepare_offer_paths(std::slice::from_ref(&g)));
+    {
+        let _guard = shelf.guard_pending_offer(snap_g.offer_id);
+        assert!(shelf.authorize_stream_source(&g.to_string_lossy()).is_ok());
+    }
+    assert!(shelf.authorize_stream_source(&g.to_string_lossy()).is_err());
+    assert_all_ok(&[&a, &b, &c, &d], "after RAII drops candidate G");
+
+    let snap_e2 = shelf.commit_prepared_offer(shelf.prepare_offer_paths(std::slice::from_ref(&e2)));
+    assert!(
+        shelf.authorize_stream_source(&e2.to_string_lossy()).is_ok(),
+        "a very fast peer must be able to fetch E2 from the pending area before confirm_offer finishes"
+    );
+    assert_all_ok(&[&a, &b, &c, &d], "while E2 is still pending");
+    assert!(shelf.confirm_offer(snap_e2.offer_id));
+    assert!(
+        shelf.authorize_stream_source(&a.to_string_lossy()).is_err(),
+        "the oldest slot A must be evicted after E2 is confirmed"
+    );
+    assert_all_ok(&[&b, &c, &d, &e2], "after E2 is confirmed");
+
+    let snap_f = shelf.commit_prepared_offer(shelf.prepare_offer_paths(std::slice::from_ref(&f)));
+    let withdraw_id = shelf.clear_and_withdraw();
+    assert!(withdraw_id > snap_f.offer_id);
+    assert!(!shelf.confirm_offer(snap_f.offer_id));
+    for p in [&a, &b, &c, &d, &e, &e2, &f, &g] {
+        assert!(
+            shelf.authorize_stream_source(&p.to_string_lossy()).is_err(),
+            "{} must not come back after the shelf was cleared",
+            p.display()
+        );
+    }
+}
+
 /// Builds a directory symlink (Unix) or an NTFS directory junction that needs no admin rights
 /// (Windows `mklink /J`) under the test directory.
 fn create_dir_link_or_junction(target_dir: &Path, link_path: &Path) -> bool {

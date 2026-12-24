@@ -298,18 +298,18 @@ fn handle_scroll(
     if !view.can_control_remote() {
         return;
     }
-    let events = view.input_bridge.on_scroll(
+    let scale = view.bridge.wheel_system_scroll_scale();
+    let events = view.input_bridge.on_scroll_with_scale(
         event.delta,
         event.modifiers,
         view.snapshot.access_mode,
         view.is_streaming(),
+        scale,
     );
-    if !events.is_empty() {
-        for item in events {
-            let _ = view.bridge.send_reliable_input(item);
-        }
-        cx.stop_propagation();
+    for item in events {
+        let _ = view.bridge.send_reliable_input(item);
     }
+    cx.stop_propagation();
 }
 
 fn handle_pinch(

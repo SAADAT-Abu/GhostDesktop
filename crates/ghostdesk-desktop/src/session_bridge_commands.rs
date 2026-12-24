@@ -378,6 +378,10 @@ impl SessionCommandBridge for DesktopSessionBridge {
         self.session.mac_key_mapping()
     }
 
+    fn wheel_system_scroll_scale(&self) -> ghostdesk_ui::WheelSystemScrollScale {
+        self.wheel_system_scroll_scale
+    }
+
     fn supports_local_cursor_hiding(&self) -> bool {
         super::os_state::native_hide_supported()
     }

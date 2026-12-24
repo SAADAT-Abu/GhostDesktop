@@ -6,7 +6,7 @@
 use std::{collections::BTreeMap, net::IpAddr, str::FromStr, time::Duration};
 
 use crate::{
-    net_env::{is_cloudflare_no_qad_relay, is_unusable_direct_ip},
+    net_env::{is_cloudflare_no_qad_relay, is_unusable_direct_ip, sanitize_direct_socket_addrs},
     stats::{IpAddressScope, classify_ip_address_scope},
 };
 use ghostdesk_application::{
@@ -441,9 +441,15 @@ pub fn diagnose_connect_failure(
         .unwrap_or_default();
 
     if matches!(policy, RelayPolicy::Disabled) {
-        return format!(
-            "{prefix}: the public relay is disabled (LAN direct connections only). For cross-network connections enable the default N0 or a self-hosted relay in “Settings → Network”{detail_suffix}"
-        );
+        return if has_usable_direct_candidate(target) {
+            format!(
+                "{prefix}: the public relay is turned off. Check that the other device is online and the ticket is still valid, and that VLAN routing, network ACLs and both firewalls allow direct UDP. You can also turn on the default N0 relay or your own under Settings → Network{detail_suffix}"
+            )
+        } else {
+            format!(
+                "{prefix}: the public relay is turned off and the other device has no usable direct address. Ask them to copy a full gd1: ticket again, with a reachable IP and UDP port, or turn on the default N0 relay or your own under Settings → Network{detail_suffix}"
+            )
+        };
     }
 
     if !local_relay.connected {
@@ -486,6 +492,14 @@ pub fn diagnose_connect_failure(
             )
         }
     }
+}
+
+fn has_usable_direct_candidate(target: &PeerAddress) -> bool {
+    let parsed = target
+        .direct_addrs
+        .iter()
+        .filter_map(|raw| raw.trim().parse::<std::net::SocketAddr>().ok());
+    !sanitize_direct_socket_addrs(parsed).is_empty()
 }
 
 fn short_relay_host(url: &str) -> &str {

@@ -113,7 +113,20 @@ pub fn execute_cli(options: HostCliOptions) -> Result<(), AppError> {
         HostRunMode::RunWorker {
             session_id,
             desktop,
-        } => run_headless_until_signal(options, session_id, desktop, true),
+        } => {
+            ghostdesk_infrastructure::platform::clipboard_files::enable_windows_service_clipboard_probe();
+            let _com_sec_guard =
+                match ghostdesk_infrastructure::platform::configure_service_worker_com_security() {
+                    Ok(guard) => Some(guard),
+                    Err(err) => {
+                        warn!(
+                            "Could not set the worker's interactive COM security policy (the host keeps running): {err}"
+                        );
+                        None
+                    }
+                };
+            run_headless_until_signal(options, session_id, desktop, true)
+        }
         HostRunMode::RunTerminalHelper {
             session_id,
             pipe_name,

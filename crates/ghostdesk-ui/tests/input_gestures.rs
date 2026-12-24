@@ -323,3 +323,222 @@ fn focus_lost_releases_held_mouse_buttons_symmetrically_before_release_all_modif
         None
     );
 }
+
+#[test]
+fn input_bridge_scroll_accumulates_with_scale_and_resets_on_guard_boundaries() {
+    use std::time::{Duration, Instant};
+
+    use ghostdesk_ui::{
+        WheelSystemScrollScale,
+        gpui_kit::{ScrollDelta, point, px},
+    };
+
+    let t0 = Instant::now();
+    let mut bridge = InputBridge::new();
+    let win_scale = WheelSystemScrollScale::from_windows_spi(Some(3), Some(3));
+
+    assert_eq!(
+        bridge.on_scroll_with_scale_at(
+            ScrollDelta::Lines(point(0.0, 3.0)),
+            Modifiers::none(),
+            AccessMode::FullControl,
+            true,
+            win_scale,
+            t0,
+        ),
+        vec![ReliableInputEvent::MouseWheel {
+            delta_x: 0,
+            delta_y: 1,
+            high_resolution: false,
+        }]
+    );
+
+    assert!(
+        bridge
+            .on_scroll_with_scale_at(
+                ScrollDelta::Pixels(point(px(0.0), px(0.2))),
+                Modifiers {
+                    control: true,
+                    ..Modifiers::none()
+                },
+                AccessMode::FullControl,
+                true,
+                win_scale,
+                t0 + Duration::from_millis(10),
+            )
+            .is_empty()
+    );
+
+    let emitted = bridge.on_scroll_with_scale_at(
+        ScrollDelta::Pixels(point(px(0.0), px(0.2))),
+        Modifiers {
+            control: true,
+            ..Modifiers::none()
+        },
+        AccessMode::FullControl,
+        true,
+        win_scale,
+        t0 + Duration::from_millis(20),
+    );
+    assert_eq!(emitted.len(), 3);
+    assert_eq!(
+        emitted[1],
+        ReliableInputEvent::MouseWheel {
+            delta_x: 0,
+            delta_y: 1,
+            high_resolution: true,
+        }
+    );
+
+    assert!(
+        bridge
+            .on_scroll_with_scale_at(
+                ScrollDelta::Pixels(point(px(0.0), px(0.2))),
+                Modifiers::none(),
+                AccessMode::FullControl,
+                true,
+                win_scale,
+                t0 + Duration::from_millis(30),
+            )
+            .is_empty()
+    );
+    let _ = bridge.on_focus_lost(AccessMode::FullControl);
+    assert!(
+        bridge
+            .on_scroll_with_scale_at(
+                ScrollDelta::Pixels(point(px(0.0), px(0.2))),
+                Modifiers::none(),
+                AccessMode::FullControl,
+                true,
+                win_scale,
+                t0 + Duration::from_millis(40),
+            )
+            .is_empty()
+    );
+
+    assert!(
+        bridge
+            .on_scroll_with_scale_at(
+                ScrollDelta::Pixels(point(px(0.0), px(0.2))),
+                Modifiers::none(),
+                AccessMode::ViewOnly,
+                true,
+                win_scale,
+                t0 + Duration::from_millis(50),
+            )
+            .is_empty()
+    );
+    assert!(
+        bridge
+            .on_scroll_with_scale_at(
+                ScrollDelta::Pixels(point(px(0.0), px(0.2))),
+                Modifiers::none(),
+                AccessMode::FullControl,
+                true,
+                win_scale,
+                t0 + Duration::from_millis(60),
+            )
+            .is_empty()
+    );
+}
+
+#[test]
+fn wheel_scale_snapshot_stays_coherent_across_runtime_spi_changes() {
+    use std::time::{Duration, Instant};
+
+    use ghostdesk_ui::{
+        WheelSystemScrollScale,
+        gpui_kit::{ScrollDelta, point},
+    };
+
+    let t0 = Instant::now();
+    let expected_notch = vec![ReliableInputEvent::MouseWheel {
+        delta_x: 0,
+        delta_y: 1,
+        high_resolution: false,
+    }];
+
+    let mut alive_bridge = InputBridge::new();
+    let frozen_at_3 = WheelSystemScrollScale::from_windows_spi(Some(3), Some(3));
+    for (step, simulated_os_lines) in [3u32, 6, u32::MAX, 3].into_iter().enumerate() {
+        let _simulated_live_scale =
+            WheelSystemScrollScale::from_windows_spi(Some(simulated_os_lines), Some(3));
+        assert_eq!(
+            alive_bridge.on_scroll_with_scale_at(
+                ScrollDelta::Lines(point(0.0, 3.0)),
+                Modifiers::none(),
+                AccessMode::FullControl,
+                true,
+                frozen_at_3,
+                t0 + Duration::from_millis(step as u64 * 400),
+            ),
+            expected_notch,
+            "a living window must keep its factor from creation and give 1 notch after the system setting changes to {simulated_os_lines}"
+        );
+    }
+
+    let mut alive_page_bridge = InputBridge::new();
+    let frozen_at_page = WheelSystemScrollScale::from_windows_spi(Some(u32::MAX), Some(3));
+    for (step, simulated_os_lines) in [u32::MAX, 3, 6, u32::MAX].into_iter().enumerate() {
+        let _simulated_live_scale =
+            WheelSystemScrollScale::from_windows_spi(Some(simulated_os_lines), Some(3));
+        assert_eq!(
+            alive_page_bridge.on_scroll_with_scale_at(
+                ScrollDelta::Lines(point(0.0, u32::MAX as f32)),
+                Modifiers::none(),
+                AccessMode::FullControl,
+                true,
+                frozen_at_page,
+                t0 + Duration::from_millis(step as u64 * 400),
+            ),
+            expected_notch,
+            "a WHEEL_PAGESCROLL window must keep giving 1 notch after the system setting changes to {simulated_os_lines}"
+        );
+    }
+
+    let mut mismatch_bridge = InputBridge::new();
+    assert!(
+        mismatch_bridge
+            .on_scroll_with_scale_at(
+                ScrollDelta::Lines(point(0.0, 3.0)),
+                Modifiers::none(),
+                AccessMode::FullControl,
+                true,
+                frozen_at_page,
+                t0,
+            )
+            .is_empty()
+    );
+    assert_eq!(
+        mismatch_bridge.on_scroll_with_scale_at(
+            ScrollDelta::Lines(point(0.0, u32::MAX as f32)),
+            Modifiers::none(),
+            AccessMode::FullControl,
+            true,
+            frozen_at_3,
+            t0 + Duration::from_millis(400),
+        ),
+        vec![ReliableInputEvent::MouseWheel {
+            delta_x: 0,
+            delta_y: i16::MAX,
+            high_resolution: true,
+        }]
+    );
+
+    for new_lines in [6u32, u32::MAX] {
+        let mut new_bridge = InputBridge::new();
+        let new_scale = WheelSystemScrollScale::from_windows_spi(Some(new_lines), Some(new_lines));
+        assert_eq!(
+            new_bridge.on_scroll_with_scale_at(
+                ScrollDelta::Lines(point(0.0, new_lines as f32)),
+                Modifiers::none(),
+                AccessMode::FullControl,
+                true,
+                new_scale,
+                t0,
+            ),
+            expected_notch,
+            "a new window created with factor {new_lines} must give exactly 1 discrete notch"
+        );
+    }
+}

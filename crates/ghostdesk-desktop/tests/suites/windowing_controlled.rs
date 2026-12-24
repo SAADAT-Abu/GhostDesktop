@@ -6,6 +6,7 @@ use super::{
     BannerClearOutcome, ControlledBannerSlot, ExistingBannerOutcome, clear_banner_if_matching,
     sync_existing_banner_slot,
 };
+use crate::win_window_ops::{MAC_BANNER_BOTTOM_MARGIN_PT, compute_mac_banner_bottom_center_origin};
 
 #[derive(Default)]
 struct FakeRegistry {
@@ -83,4 +84,71 @@ fn successful_refresh_keeps_slot_and_empty_slot_rebuilds() {
         panic!("empty slot must not invoke refresh closure")
     });
     assert_eq!(outcome, ExistingBannerOutcome::Rebuild);
+}
+
+#[test]
+fn mac_banner_bottom_center_standard_visible_frame() {
+    let (x, y) = compute_mac_banner_bottom_center_origin(
+        0.0,
+        68.0,
+        1680.0,
+        957.0,
+        388.0,
+        44.0,
+        MAC_BANNER_BOTTOM_MARGIN_PT,
+    );
+    assert_eq!((x, y), (646.0, 84.0));
+}
+
+#[test]
+fn mac_banner_bottom_center_clamps_narrow_screen() {
+    let (x, y) = compute_mac_banner_bottom_center_origin(
+        10.0,
+        40.0,
+        300.0,
+        600.0,
+        388.0,
+        44.0,
+        MAC_BANNER_BOTTOM_MARGIN_PT,
+    );
+    assert_eq!((x, y), (10.0, 56.0));
+}
+
+#[test]
+fn mac_banner_bottom_center_clamps_short_screen() {
+    let (x, y) = compute_mac_banner_bottom_center_origin(
+        0.0,
+        68.0,
+        1280.0,
+        50.0,
+        388.0,
+        44.0,
+        MAC_BANNER_BOTTOM_MARGIN_PT,
+    );
+    assert_eq!((x, y), (446.0, 74.0));
+
+    let (x_ultra, y_ultra) = compute_mac_banner_bottom_center_origin(
+        0.0,
+        68.0,
+        1280.0,
+        30.0,
+        388.0,
+        44.0,
+        MAC_BANNER_BOTTOM_MARGIN_PT,
+    );
+    assert_eq!((x_ultra, y_ultra), (446.0, 68.0));
+}
+
+#[test]
+fn mac_banner_bottom_center_supports_negative_secondary_origin() {
+    let (x, y) = compute_mac_banner_bottom_center_origin(
+        -1920.0,
+        40.0,
+        1920.0,
+        1000.0,
+        388.0,
+        44.0,
+        MAC_BANNER_BOTTOM_MARGIN_PT,
+    );
+    assert_eq!((x, y), (-1154.0, 56.0));
 }

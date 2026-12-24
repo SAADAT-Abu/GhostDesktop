@@ -32,6 +32,117 @@ use crate::{
 const FILES_DIGEST_DOMAIN: &[u8] = b"ghostdesk:clipboard:files:v1:";
 const MAX_CLIPBOARD_FILES_COUNT: usize = 4096;
 
+#[doc(hidden)]
+pub const PROBE_PIPE_PREFIX: &str = r"\\.\pipe\ghostdesk-vclip-probe-";
+#[doc(hidden)]
+pub const MAX_PROBE_RESPONSE_BYTES: usize = 256 * 1024;
+
+#[doc(hidden)]
+pub const HRESULT_DV_E_FORMATETC: i32 = 0x8004_0064_u32 as i32;
+#[doc(hidden)]
+pub const HRESULT_DV_E_LINDEX: i32 = 0x8004_0068_u32 as i32;
+#[doc(hidden)]
+pub const HRESULT_DV_E_TYMED: i32 = 0x8004_0069_u32 as i32;
+#[doc(hidden)]
+pub const HRESULT_DV_E_DVASPECT: i32 = 0x8004_006B_u32 as i32;
+#[doc(hidden)]
+pub const HRESULT_CLIPBRD_E_CANT_OPEN: i32 = 0x8004_01D0_u32 as i32;
+#[doc(hidden)]
+pub const HRESULT_CLIPBRD_E_BAD_DATA: i32 = 0x8004_01D3_u32 as i32;
+#[doc(hidden)]
+pub const HRESULT_RPC_E_CHANGED_MODE: i32 = 0x8001_0106_u32 as i32;
+
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OleGetDataDisposition {
+    EmptyConfirmed,
+    RetryableError { hr_code: i32 },
+}
+
+#[doc(hidden)]
+pub fn classify_ole_getdata_hresult(hr_code: i32, hdrop_available: bool) -> OleGetDataDisposition {
+    let format_unsupported = matches!(
+        hr_code,
+        HRESULT_DV_E_FORMATETC | HRESULT_DV_E_TYMED | HRESULT_DV_E_DVASPECT | HRESULT_DV_E_LINDEX
+    );
+    if format_unsupported && !hdrop_available {
+        OleGetDataDisposition::EmptyConfirmed
+    } else {
+        OleGetDataDisposition::RetryableError { hr_code }
+    }
+}
+
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ClipboardFileFallback {
+    Skip,
+    ProbeOrOle { hdrop_available: bool },
+}
+
+#[doc(hidden)]
+pub fn decide_clipboard_file_fallback(
+    hdrop_available: bool,
+    has_data_object: bool,
+    has_unicode_text: bool,
+) -> ClipboardFileFallback {
+    if hdrop_available {
+        ClipboardFileFallback::ProbeOrOle {
+            hdrop_available: true,
+        }
+    } else if has_data_object && !has_unicode_text {
+        ClipboardFileFallback::ProbeOrOle {
+            hdrop_available: false,
+        }
+    } else {
+        ClipboardFileFallback::Skip
+    }
+}
+
+#[doc(hidden)]
+pub fn validate_probe_pipe_name(pipe_name: &str) -> bool {
+    let Some(suffix) = pipe_name.strip_prefix(PROBE_PIPE_PREFIX) else {
+        return false;
+    };
+    suffix.len() == 32 && suffix.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+#[doc(hidden)]
+pub fn encode_probe_paths_bounded(paths: &[PathBuf], max_bytes: usize) -> Vec<u8> {
+    if max_bytes < 2 {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(max_bytes.min(4096));
+    out.push(b'[');
+    let mut included = 0usize;
+    for path in paths {
+        let encoded = match serde_json::to_vec(path) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                tracing::warn!(error = %err, "Skipping a clipboard file path that cannot be written as UTF-8 JSON");
+                continue;
+            }
+        };
+        let comma = usize::from(included > 0);
+        let needed = comma.saturating_add(encoded.len()).saturating_add(1);
+        if out.len().saturating_add(needed) > max_bytes {
+            tracing::warn!(
+                included,
+                total = paths.len(),
+                max_bytes,
+                "The clipboard probe's file paths exceed the JSON size limit; cut them at a valid array boundary to avoid endless retries"
+            );
+            break;
+        }
+        if comma == 1 {
+            out.push(b',');
+        }
+        out.extend_from_slice(&encoded);
+        included += 1;
+    }
+    out.push(b']');
+    out
+}
+
 /// Low-level platform clipboard read/write abstraction (supporting text, PNG images and optional
 /// file path lists).
 pub trait ClipboardBackend: Send + Sync {
@@ -103,6 +214,17 @@ pub trait SingleThreadClipboardDriver {
     /// defaults to `false`.
     fn is_privacy_marked(&mut self) -> bool {
         false
+    }
+
+    fn read_files(&mut self) -> Result<Vec<PathBuf>, InfraError> {
+        Ok(Vec::new())
+    }
+
+    fn write_files(&mut self, _paths: &[PathBuf]) -> Result<(), InfraError> {
+        Err(InfraError::Unsupported {
+            feature: "clipboard_file_list",
+            reason: "This clipboard driver cannot write file lists".to_owned(),
+        })
     }
 }
 
@@ -368,6 +490,44 @@ fn percent_decode_utf8(input: &str) -> Result<String, InfraError> {
     String::from_utf8(out).map_err(|err| InfraError::Clipboard {
         reason: format!("A clipboard file URI contains an invalid UTF-8 sequence: {err}"),
     })
+}
+
+pub fn enable_windows_service_clipboard_probe() {
+    #[cfg(windows)]
+    {
+        win_hdrop::enable_windows_service_clipboard_probe();
+    }
+}
+
+pub fn maybe_run_clipboard_files_probe_from_args() -> Option<std::process::ExitCode> {
+    #[cfg(windows)]
+    {
+        if std::env::args_os().nth(1).as_deref()
+            == Some(std::ffi::OsStr::new(win_hdrop::CLIPBOARD_FILES_PROBE_ARG))
+        {
+            return Some(win_hdrop::run_clipboard_files_probe_child());
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+#[doc(hidden)]
+pub fn is_clipboard_probe_eligible_for_test() -> bool {
+    win_hdrop::is_eligible_for_user_token_probe()
+}
+
+#[cfg(windows)]
+#[doc(hidden)]
+pub fn run_probe_pipe_exchange_for_test<F>(
+    sddl: &str,
+    timeout: std::time::Duration,
+    launcher: F,
+) -> Result<Vec<PathBuf>, InfraError>
+where
+    F: FnOnce(&str) -> Result<std::process::Child, InfraError>,
+{
+    win_hdrop::run_probe_pipe_exchange_for_test(sddl, timeout, launcher)
 }
 
 /// Reads the local file list in the current host system clipboard; if

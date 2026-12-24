@@ -150,6 +150,8 @@ pub struct LiveViewerSession {
     pub(crate) force_relay: Arc<AtomicBool>,
     pub(crate) diag_router: DiagProbeRouter,
     pub(crate) last_synced_clipboard_seq: AtomicU64,
+    pub(crate) last_offered_file_seq: AtomicU64,
+    pub(crate) clipboard_send_arbiter: Arc<AsyncMutex<()>>,
     pub(crate) clipboard_outbound: ghostdesk_infrastructure::ClipboardOutboundGuard,
     pub(crate) offered_remote_files: Mutex<Option<(u64, Vec<OfferedRemoteFile>)>>,
     pub(crate) uac_warning: AtomicBool,
@@ -283,6 +285,8 @@ impl LiveViewerSession {
             force_relay,
             diag_router: DiagProbeRouter::new(),
             last_synced_clipboard_seq: AtomicU64::new(0),
+            last_offered_file_seq: AtomicU64::new(0),
+            clipboard_send_arbiter: Arc::new(AsyncMutex::new(())),
             clipboard_outbound: ghostdesk_infrastructure::ClipboardOutboundGuard::new(),
             offered_remote_files: Mutex::new(None),
             uac_warning: AtomicBool::new(false),
@@ -391,5 +395,14 @@ impl LiveViewerSession {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone()
+    }
+
+    pub fn remote_capabilities_ext(&self) -> Option<ghostdesk_protocol::PeerCapabilitiesExtInfo> {
+        self.orchestrator.remote_capabilities_ext()
+    }
+
+    pub fn last_offered_file_seq(&self) -> u64 {
+        self.last_offered_file_seq
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 }

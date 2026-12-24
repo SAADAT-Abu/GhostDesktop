@@ -9,6 +9,9 @@ fn main() -> ExitCode {
     if let Some(code) = ghostdesk_infrastructure::maybe_run_state_watchdog_from_args() {
         return code;
     }
+    if let Some(code) = ghostdesk_infrastructure::maybe_run_clipboard_files_probe_from_args() {
+        return code;
+    }
     if let Some(code) = ghostdesk_media::maybe_run_codec_probe_child_from_args() {
         return code;
     }

@@ -49,6 +49,7 @@ pub const FEAT_STANDALONE_INPUT_EPOCH: u64 = 1 << 13;
 /// Cursor presentation negotiation and per-stream state sync capability; not yet in
 /// `KNOWN_FEATURE_BITS`, announced explicitly once the composition root is wired.
 pub const FEAT_CURSOR_PRESENTATION: u64 = 1 << 14;
+pub const FEAT_TRANSFER_RESOLVED_PATH: u64 = 1 << 15;
 /// All feature bits defined in this version (future bits may only be appended at higher positions).
 pub const KNOWN_FEATURE_BITS: u64 = FEAT_DIAG_PROBE
     | FEAT_REMOTE_FILE_OFFER

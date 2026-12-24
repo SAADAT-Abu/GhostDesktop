@@ -155,6 +155,19 @@ impl ArboardSingleThreadDriver {
     }
 }
 
+fn should_retry_files_after_desktop_sync(err: &InfraError) -> bool {
+    match err {
+        InfraError::Clipboard { reason } => {
+            !reason.contains("clipboard probe")
+                && !reason.contains("HRESULT=")
+                && !reason.contains("OleInitialize")
+                && !reason.contains("OleGetClipboard")
+                && !reason.contains("IDataObject::GetData")
+        }
+        _ => false,
+    }
+}
+
 impl SingleThreadClipboardDriver for ArboardSingleThreadDriver {
     /// Syncs the current input desktop on the single-thread driver and reads text or an image once.
     fn read(&mut self) -> Result<Option<ClipboardPayload>, InfraError> {
@@ -192,6 +205,34 @@ impl SingleThreadClipboardDriver for ArboardSingleThreadDriver {
     fn is_privacy_marked(&mut self) -> bool {
         let _ = crate::platform::win_session::sync_current_thread_to_active_input_desktop();
         system_clipboard_privacy_marked()
+    }
+
+    fn read_files(&mut self) -> Result<Vec<PathBuf>, InfraError> {
+        match read_system_clipboard_files() {
+            Ok(files) => Ok(files),
+            Err(first_err) => {
+                if should_retry_files_after_desktop_sync(&first_err)
+                    && self.sync_desktop_and_reopen()
+                {
+                    read_system_clipboard_files()
+                } else {
+                    Err(first_err)
+                }
+            }
+        }
+    }
+
+    fn write_files(&mut self, paths: &[PathBuf]) -> Result<(), InfraError> {
+        match write_system_clipboard_files(paths) {
+            Ok(()) => Ok(()),
+            Err(first_err) => {
+                if self.sync_desktop_and_reopen() {
+                    write_system_clipboard_files(paths)
+                } else {
+                    Err(first_err)
+                }
+            }
+        }
     }
 }
 
@@ -237,12 +278,12 @@ impl ClipboardBackend for ArboardClipboardBackend {
     /// Reads the local file list in the host system clipboard (automatically skipping remote
     /// virtual file mount markers).
     fn read_files_raw(&self) -> Result<Vec<PathBuf>, InfraError> {
-        read_system_clipboard_files()
+        self.worker.read_files_raw()
     }
 
     /// Writes a local file path list into the host system clipboard.
     fn write_files_raw(&self, paths: &[PathBuf]) -> Result<(), InfraError> {
-        write_system_clipboard_files(paths)
+        self.worker.write_files_raw(paths)
     }
 
     /// Probes the password manager privacy exemption marker through the dedicated clipboard thread.

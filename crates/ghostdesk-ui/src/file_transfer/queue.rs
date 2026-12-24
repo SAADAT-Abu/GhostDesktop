@@ -235,6 +235,49 @@ fn render_queue_table_header(theme: ThemeTokens) -> AnyElement {
         .into_any_element()
 }
 
+pub fn is_internal_transfer_marker(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    trimmed.starts_with("/@drop/")
+        || trimmed == "/incoming"
+        || trimmed.starts_with("/incoming/")
+        || trimmed.starts_with("\\incoming\\")
+}
+
+pub fn format_display_transfer_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.starts_with("/@drop/") {
+        if let Some((_, rel)) = trimmed.split_once("/@rel/")
+            && !rel.is_empty()
+        {
+            return format!("Remote drop folder/{rel} (the other device did not report the path)");
+        }
+        return "Remote drop folder (the other device did not report the path)".to_owned();
+    }
+    if trimmed == "/incoming" || trimmed == "/incoming/" || trimmed == "\\incoming\\" {
+        return "Remote default download folder".to_owned();
+    }
+    if let Some((_, rel)) = trimmed.split_once("/@rel/")
+        && trimmed.starts_with("/incoming/")
+        && !rel.is_empty()
+    {
+        return format!("Remote default download folder/{rel}");
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("/incoming/")
+        .or_else(|| trimmed.strip_prefix("\\incoming\\"))
+        && !rest.is_empty()
+    {
+        return format!("Remote default download folder/{rest}");
+    }
+    if let Some(unc) = trimmed.strip_prefix(r"\\?\UNC\") {
+        return format!(r"\\{unc}");
+    }
+    if let Some(stripped) = trimmed.strip_prefix(r"\\?\") {
+        return stripped.to_owned();
+    }
+    trimmed.to_owned()
+}
+
 fn render_transfer_row(
     item: &TransferProgressItem,
     confirming_cancel: bool,
@@ -248,18 +291,24 @@ fn render_transfer_row(
     let pct = (ratio * 100.0).round() as u32;
     let remaining = task.total_bytes.saturating_sub(task.transferred_bytes);
 
-    let (dir_icon, src_path, dst_path) = match task.direction {
+    let (dir_icon, src_raw, dst_raw) = match task.direction {
         TransferDirection::Upload => (
             IconName::Upload,
-            task.local_path.clone(),
-            task.remote_path.clone(),
+            task.local_path.as_str(),
+            task.remote_path.as_str(),
         ),
         TransferDirection::Download => (
             IconName::Download,
-            task.remote_path.clone(),
-            task.local_path.clone(),
+            task.remote_path.as_str(),
+            task.local_path.as_str(),
         ),
     };
+    let src_path = format_display_transfer_path(src_raw);
+    let dst_path = format_display_transfer_path(dst_raw);
+    let src_copyable = (!src_raw.trim().is_empty() && !is_internal_transfer_marker(src_raw))
+        .then(|| src_path.clone());
+    let dst_copyable = (!dst_raw.trim().is_empty() && !is_internal_transfer_marker(dst_raw))
+        .then(|| dst_path.clone());
 
     let (status_text, bar_color, status_color) = match state {
         TransferState::Queued => ("Queued".to_owned(), theme.accent, theme.muted),
@@ -393,21 +442,59 @@ fn render_transfer_row(
             div()
                 .flex_1()
                 .min_w_0()
-                .font_family(ThemeTokens::mono_font_family())
-                .text_size(px(11.5))
-                .text_color(theme.muted)
-                .truncate()
-                .child(src_path),
+                .flex()
+                .items_center()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .font_family(ThemeTokens::mono_font_family())
+                        .text_size(px(11.5))
+                        .text_color(theme.muted)
+                        .truncate()
+                        .child(src_path),
+                )
+                .when_some(src_copyable, |cell, copy_path| {
+                    cell.child(
+                        Button::new(SharedString::from(format!("ft-row-copy-src-{transfer_id}")))
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Copy)
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                view.copy_transfer_path(&copy_path, cx);
+                            })),
+                    )
+                }),
         )
         .child(
             div()
                 .flex_1()
                 .min_w_0()
-                .font_family(ThemeTokens::mono_font_family())
-                .text_size(px(11.5))
-                .text_color(theme.muted)
-                .truncate()
-                .child(dst_path),
+                .flex()
+                .items_center()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .font_family(ThemeTokens::mono_font_family())
+                        .text_size(px(11.5))
+                        .text_color(theme.muted)
+                        .truncate()
+                        .child(dst_path),
+                )
+                .when_some(dst_copyable, |cell, copy_path| {
+                    cell.child(
+                        Button::new(SharedString::from(format!("ft-row-copy-dst-{transfer_id}")))
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Copy)
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                view.copy_transfer_path(&copy_path, cx);
+                            })),
+                    )
+                }),
         )
         .child(
             div()

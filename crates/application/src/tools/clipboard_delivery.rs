@@ -46,23 +46,9 @@ pub async fn deliver_clipboard_control(
 ) -> (ClipboardDelivery, Option<AppError>) {
     let mut last_error = None;
     for attempt in 1..=CLIPBOARD_DELIVERY_ATTEMPTS {
-        let result = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return (ClipboardDelivery::Cancelled, None),
-            result = tokio::time::timeout(
-                CLIPBOARD_DELIVERY_ATTEMPT_TIMEOUT,
-                transport.send_control(message),
-            ) => result,
-        };
-        match result {
-            Ok(Ok(())) => return (ClipboardDelivery::Sent, None),
-            Ok(Err(error)) => last_error = Some(error),
-            Err(_) => {
-                last_error = Some(AppError::Timeout(format!(
-                    "Delivering the clipboard control frame timed out ({}ms)",
-                    CLIPBOARD_DELIVERY_ATTEMPT_TIMEOUT.as_millis()
-                )));
-            }
+        match deliver_clipboard_control_once(transport, cancel, message).await {
+            (ClipboardDelivery::Failed, error) => last_error = error,
+            finished => return finished,
         }
         if attempt < CLIPBOARD_DELIVERY_ATTEMPTS {
             tokio::select! {
@@ -73,6 +59,36 @@ pub async fn deliver_clipboard_control(
         }
     }
     (ClipboardDelivery::Failed, last_error)
+}
+
+/// Delivers one clipboard control message with a single bounded attempt.
+///
+/// For callers that read the clipboard again on their next tick: a retry here would repeat content
+/// that may be out of date by then.
+pub async fn deliver_clipboard_control_once(
+    transport: &dyn PeerTransport,
+    cancel: &CancellationToken,
+    message: &ControlMessage,
+) -> (ClipboardDelivery, Option<AppError>) {
+    let result = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return (ClipboardDelivery::Cancelled, None),
+        result = tokio::time::timeout(
+            CLIPBOARD_DELIVERY_ATTEMPT_TIMEOUT,
+            transport.send_control(message),
+        ) => result,
+    };
+    match result {
+        Ok(Ok(())) => (ClipboardDelivery::Sent, None),
+        Ok(Err(error)) => (ClipboardDelivery::Failed, Some(error)),
+        Err(_) => (
+            ClipboardDelivery::Failed,
+            Some(AppError::Timeout(format!(
+                "Delivering the clipboard control frame timed out ({}ms)",
+                CLIPBOARD_DELIVERY_ATTEMPT_TIMEOUT.as_millis()
+            ))),
+        ),
+    }
 }
 
 /// Net byte count of the current clipboard payload, reused for over-limit warnings and budget

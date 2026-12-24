@@ -74,6 +74,7 @@ pub struct InputBridge {
     pub(super) last_window_cursor: Option<(f32, f32)>,
     pub(super) pinch_accumulator: f32,
     pub(super) synthetic_pinch_modifier: Option<TrackedKey>,
+    pub(super) wheel_accumulator: crate::WheelDeltaAccumulator,
 }
 
 impl Default for InputBridge {
@@ -102,6 +103,7 @@ impl InputBridge {
             last_window_cursor: None,
             pinch_accumulator: 0.0,
             synthetic_pinch_modifier: None,
+            wheel_accumulator: crate::WheelDeltaAccumulator::new(),
         }
     }
 
@@ -476,10 +478,15 @@ impl InputBridge {
     pub fn on_focus_lost(&mut self, access_mode: AccessMode) -> Vec<ReliableInputEvent> {
         self.capturing = false;
         self.last_window_cursor = None;
+        self.wheel_accumulator.reset();
         if access_mode == AccessMode::ViewOnly {
             self.clear_local_tracking();
             return Vec::new();
         }
         self.release_all_for_guard()
+    }
+
+    pub fn reset_wheel_accumulator(&mut self) {
+        self.wheel_accumulator.reset();
     }
 }

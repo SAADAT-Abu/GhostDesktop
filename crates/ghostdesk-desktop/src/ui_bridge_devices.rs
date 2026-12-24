@@ -99,7 +99,7 @@ impl DesktopUiBridge {
             let (ready, path_summary, detail_tooltip) = match policy {
                 RelayPolicy::Disabled => (
                     true,
-                    "System service ready · LAN direct only".to_owned(),
+                    "System service ready · Direct only".to_owned(),
                     format!(
                         "Windows background system service online (supports wake from screen-off/lock screen unlock/UAC)\nPublic relay disabled\nThis computer's EndpointId: {}",
                         endpoint_id.as_str()
@@ -193,9 +193,9 @@ impl DesktopUiBridge {
         let (ready, path_summary, detail_tooltip) = match policy {
             RelayPolicy::Disabled => (
                 true,
-                "P2P ready · LAN direct only".to_owned(),
+                "P2P ready · Direct only".to_owned(),
                 format!(
-                    "Public relay disabled (LAN direct only)\nThis computer's EndpointId: {}",
+                    "The public relay is off (direct connections to reachable addresses only)\nThis device's EndpointId: {}",
                     endpoint_id.as_str()
                 ),
             ),
@@ -217,7 +217,7 @@ impl DesktopUiBridge {
                 } else if let Some(err) = relay.last_error {
                     (
                         false,
-                        "N0 relay not connected · LAN only".to_owned(),
+                        "N0 relay not connected · Direct may still work".to_owned(),
                         format!(
                             "Could not connect to the overseas default N0 public relay: {err}\nFor connections across home networks, switch to a self-hosted relay in “Settings → Network”\nThis computer's EndpointId: {}",
                             endpoint_id.as_str()

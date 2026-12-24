@@ -246,6 +246,239 @@ impl Drop for VirtualFileClipboardSession {
     }
 }
 
+pub struct WorkerComSecurityGuard {
+    #[cfg(windows)]
+    should_uninit: bool,
+    _not_send_sync: std::marker::PhantomData<*mut ()>,
+}
+
+impl Drop for WorkerComSecurityGuard {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        if self.should_uninit {
+            unsafe {
+                windows::Win32::System::Com::CoUninitialize();
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+struct OwnedAbsoluteSecurityDescriptor {
+    abs_sd_buf: Vec<u8>,
+    _dacl_buf: Vec<u8>,
+    _sacl_buf: Vec<u8>,
+    _owner_buf: Vec<u8>,
+    _group_buf: Vec<u8>,
+}
+
+#[cfg(windows)]
+impl OwnedAbsoluteSecurityDescriptor {
+    fn as_ptr(&mut self) -> windows::Win32::Security::PSECURITY_DESCRIPTOR {
+        windows::Win32::Security::PSECURITY_DESCRIPTOR(self.abs_sd_buf.as_mut_ptr().cast())
+    }
+}
+
+#[cfg(windows)]
+fn build_worker_com_absolute_sd() -> Result<OwnedAbsoluteSecurityDescriptor, InfraError> {
+    use windows::{
+        Win32::{
+            Foundation::{ERROR_INSUFFICIENT_BUFFER, HLOCAL, LocalFree},
+            Security::{
+                ACL,
+                Authorization::{
+                    ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+                },
+                IsValidSecurityDescriptor, MakeAbsoluteSD, PSECURITY_DESCRIPTOR, PSID,
+                SECURITY_DESCRIPTOR,
+            },
+        },
+        core::PCWSTR,
+    };
+
+    let user_ace = crate::platform::win_session::resolve_active_console_user_identity()
+        .map(|(_, sid)| sid)
+        .filter(|sid| crate::platform::win_user_process::is_interactive_user_sid(sid))
+        .unwrap_or_else(|| "IU".to_owned());
+    let sddl = format!("O:SYG:SYD:(A;;0x3;;;SY)(A;;0x3;;;BA)(A;;0x3;;;{user_ace})\0");
+    let wide: Vec<u16> = sddl.encode_utf16().collect();
+    let mut self_rel_sd = PSECURITY_DESCRIPTOR::default();
+
+    unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            PCWSTR(wide.as_ptr()),
+            SDDL_REVISION_1,
+            &mut self_rel_sd,
+            None,
+        )
+    }
+    .map_err(|err| InfraError::Clipboard {
+        reason: format!("Could not build the worker COM security descriptor: {err}"),
+    })?;
+
+    let mut abs_sd_size = 0u32;
+    let mut dacl_size = 0u32;
+    let mut sacl_size = 0u32;
+    let mut owner_size = 0u32;
+    let mut group_size = 0u32;
+    let probe_res = unsafe {
+        MakeAbsoluteSD(
+            self_rel_sd,
+            None,
+            &mut abs_sd_size,
+            None,
+            &mut dacl_size,
+            None,
+            &mut sacl_size,
+            None,
+            &mut owner_size,
+            None,
+            &mut group_size,
+        )
+    };
+    if let Err(err) = probe_res
+        && err.code() != ERROR_INSUFFICIENT_BUFFER.to_hresult()
+    {
+        unsafe {
+            let _ = LocalFree(Some(HLOCAL(self_rel_sd.0)));
+        }
+        return Err(InfraError::Clipboard {
+            reason: format!(
+                "Could not get the buffer size for the absolute COM security descriptor: {err}"
+            ),
+        });
+    }
+
+    let mut abs_sd_buf =
+        vec![0u8; abs_sd_size.max(std::mem::size_of::<SECURITY_DESCRIPTOR>() as u32) as usize];
+    let mut dacl_buf = vec![0u8; dacl_size as usize];
+    let mut sacl_buf = vec![0u8; sacl_size as usize];
+    let mut owner_buf = vec![0u8; owner_size as usize];
+    let mut group_buf = vec![0u8; group_size as usize];
+
+    let abs_sd_ptr = PSECURITY_DESCRIPTOR(abs_sd_buf.as_mut_ptr().cast());
+    let dacl_ptr = (!dacl_buf.is_empty()).then(|| dacl_buf.as_mut_ptr().cast::<ACL>());
+    let sacl_ptr = (!sacl_buf.is_empty()).then(|| sacl_buf.as_mut_ptr().cast::<ACL>());
+    let owner_ptr = (!owner_buf.is_empty()).then(|| PSID(owner_buf.as_mut_ptr().cast()));
+    let group_ptr = (!group_buf.is_empty()).then(|| PSID(group_buf.as_mut_ptr().cast()));
+
+    let make_res = unsafe {
+        MakeAbsoluteSD(
+            self_rel_sd,
+            Some(abs_sd_ptr),
+            &mut abs_sd_size,
+            dacl_ptr,
+            &mut dacl_size,
+            sacl_ptr,
+            &mut sacl_size,
+            owner_ptr,
+            &mut owner_size,
+            group_ptr,
+            &mut group_size,
+        )
+    };
+    unsafe {
+        let _ = LocalFree(Some(HLOCAL(self_rel_sd.0)));
+    }
+    make_res.map_err(|err| InfraError::Clipboard {
+        reason: format!("Could not convert the COM security descriptor to absolute form: {err}"),
+    })?;
+
+    if !unsafe { IsValidSecurityDescriptor(abs_sd_ptr) }.as_bool() {
+        return Err(InfraError::Clipboard {
+            reason:
+                "The converted COM security descriptor failed the IsValidSecurityDescriptor check"
+                    .to_owned(),
+        });
+    }
+
+    Ok(OwnedAbsoluteSecurityDescriptor {
+        abs_sd_buf,
+        _dacl_buf: dacl_buf,
+        _sacl_buf: sacl_buf,
+        _owner_buf: owner_buf,
+        _group_buf: group_buf,
+    })
+}
+
+#[doc(hidden)]
+pub fn validate_worker_com_absolute_security_descriptor() -> Result<(), InfraError> {
+    #[cfg(windows)]
+    {
+        let _ = build_worker_com_absolute_sd()?;
+    }
+    Ok(())
+}
+
+pub fn configure_service_worker_com_security() -> Result<WorkerComSecurityGuard, InfraError> {
+    #[cfg(windows)]
+    {
+        use windows::Win32::{
+            Foundation::{RPC_E_CHANGED_MODE, RPC_E_TOO_LATE},
+            System::Com::{
+                COINIT_MULTITHREADED, CoInitializeEx, CoInitializeSecurity, CoUninitialize,
+                EOAC_NONE, RPC_C_AUTHN_LEVEL_DEFAULT, RPC_C_IMP_LEVEL_IDENTIFY,
+            },
+        };
+
+        let mut abs_sd = build_worker_com_absolute_sd()?;
+        let abs_sd_ptr = abs_sd.as_ptr();
+
+        let com_hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        let com_init_ok = if com_hr.is_ok() {
+            true
+        } else if com_hr == RPC_E_CHANGED_MODE {
+            false
+        } else {
+            return Err(InfraError::Clipboard {
+                reason: format!("Could not initialize the worker's COM apartment: {com_hr:?}"),
+            });
+        };
+
+        let init_res = unsafe {
+            CoInitializeSecurity(
+                Some(abs_sd_ptr),
+                -1,
+                None,
+                None,
+                RPC_C_AUTHN_LEVEL_DEFAULT,
+                RPC_C_IMP_LEVEL_IDENTIFY,
+                None,
+                EOAC_NONE,
+                None,
+            )
+        };
+
+        match init_res {
+            Ok(()) => Ok(WorkerComSecurityGuard {
+                should_uninit: com_init_ok,
+                _not_send_sync: std::marker::PhantomData,
+            }),
+            Err(err) if err.code() == RPC_E_TOO_LATE => Ok(WorkerComSecurityGuard {
+                should_uninit: com_init_ok,
+                _not_send_sync: std::marker::PhantomData,
+            }),
+            Err(err) => {
+                if com_init_ok {
+                    unsafe {
+                        CoUninitialize();
+                    }
+                }
+                Err(InfraError::Clipboard {
+                    reason: format!("Could not set the worker's COM security policy: {err}"),
+                })
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    {
+        Ok(WorkerComSecurityGuard {
+            _not_send_sync: std::marker::PhantomData,
+        })
+    }
+}
+
 pub fn place_virtual_files_on_clipboard(
     files: Vec<VirtualFileDescriptor>,
     source: Arc<dyn VirtualFileChunkSource>,

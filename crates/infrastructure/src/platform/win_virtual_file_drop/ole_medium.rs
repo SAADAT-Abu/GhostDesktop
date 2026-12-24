@@ -14,10 +14,11 @@ use windows::{
             Com::{STGMEDIUM, STGMEDIUM_0, TYMED_HGLOBAL},
             DataExchange::{IsClipboardFormatAvailable, RegisterClipboardFormatW},
             Memory::{GHND, GlobalAlloc, GlobalLock, GlobalUnlock},
+            Ole::DROPEFFECT_COPY,
         },
         UI::Shell::{
-            CFSTR_FILECONTENTS, CFSTR_FILEDESCRIPTORW, FD_ATTRIBUTES, FD_FILESIZE, FD_PROGRESSUI,
-            FD_UNICODE, FD_WRITESTIME, FILEDESCRIPTORW,
+            CFSTR_FILECONTENTS, CFSTR_FILEDESCRIPTORW, CFSTR_PREFERREDDROPEFFECT, FD_ATTRIBUTES,
+            FD_FILESIZE, FD_PROGRESSUI, FD_UNICODE, FD_WRITESTIME, FILEDESCRIPTORW,
         },
     },
     core::{PCWSTR, Result as WinResult},
@@ -33,6 +34,7 @@ const ORIGIN_MARKER_MAGIC: &[u8; 8] = b"NNDKVCLP";
 
 static CF_FILE_DESCRIPTOR_W: OnceLock<u16> = OnceLock::new();
 static CF_FILE_CONTENTS: OnceLock<u16> = OnceLock::new();
+static CF_PREFERRED_DROP_EFFECT: OnceLock<u16> = OnceLock::new();
 static CF_VIRTUAL_ORIGIN: OnceLock<u16> = OnceLock::new();
 
 pub(crate) fn clipboard_format_file_descriptor_w() -> Result<u16, InfraError> {
@@ -51,6 +53,33 @@ pub(crate) fn clipboard_format_file_contents() -> Result<u16, InfraError> {
     // SAFETY: `CFSTR_FILECONTENTS` points to a static NUL-terminated UTF-16 constant.
     let id = unsafe { RegisterClipboardFormatW(CFSTR_FILECONTENTS) };
     cache_registered_format(id, &CF_FILE_CONTENTS, "CFSTR_FILECONTENTS")
+}
+
+pub(crate) fn clipboard_format_preferred_drop_effect() -> Result<u16, InfraError> {
+    if let Some(&cached) = CF_PREFERRED_DROP_EFFECT.get() {
+        return Ok(cached);
+    }
+    let id = unsafe { RegisterClipboardFormatW(CFSTR_PREFERREDDROPEFFECT) };
+    cache_registered_format(id, &CF_PREFERRED_DROP_EFFECT, "CFSTR_PREFERREDDROPEFFECT")
+}
+
+pub(crate) fn build_preferred_drop_effect_copy_medium() -> WinResult<STGMEDIUM> {
+    let hglobal = unsafe { GlobalAlloc(GHND, size_of::<u32>()) }
+        .map_err(|_| windows::core::Error::from(E_OUTOFMEMORY))?;
+    let locked = unsafe { GlobalLock(hglobal) }.cast::<u32>();
+    if locked.is_null() {
+        let _ = unsafe { GlobalFree(Some(hglobal)) };
+        return Err(E_OUTOFMEMORY.into());
+    }
+    unsafe {
+        ptr::write_unaligned(locked, DROPEFFECT_COPY.0);
+        let _ = GlobalUnlock(hglobal);
+    }
+    Ok(STGMEDIUM {
+        tymed: TYMED_HGLOBAL.0 as u32,
+        u: STGMEDIUM_0 { hGlobal: hglobal },
+        pUnkForRelease: ManuallyDrop::new(None),
+    })
 }
 
 pub fn clipboard_format_virtual_origin() -> Result<u16, InfraError> {

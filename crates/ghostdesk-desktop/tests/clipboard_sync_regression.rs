@@ -24,6 +24,12 @@ use ghostdesk_application::{
     },
 };
 use ghostdesk_desktop::{
+    host_net_diag::{
+        ClipboardPostReadGate, LegacyClipboardFilesOutcome, PreparedLegacyClipboardFilesOutcome,
+        collect_offered_clipboard_files_since, commit_file_offer_sent,
+        evaluate_clipboard_slow_read_gate, prepare_offered_clipboard_files_since,
+        should_skip_poll_for_same_seq, should_skip_pre_paste_for_offered_files,
+    },
     host_service::{HostRuntimeDeps, HostRuntimeService},
     session_bridge::DesktopSessionBridge,
     shared_peer::{current_device_os, now_unix_us},
@@ -31,8 +37,9 @@ use ghostdesk_desktop::{
 };
 use ghostdesk_domain::{AccessMode, AccessPolicy, SessionPhase, StreamProfile, VideoCodecKind};
 use ghostdesk_infrastructure::{
-    ClipboardBackend, InfraError, MemoryClipboardBackend, SystemClipboardPort,
-    SystemControlAdapter, SystemControlBackend,
+    ClipboardBackend, ClipboardOutboundGuard, FileAccessOperation, FileSessionTrust,
+    HostFileAccessGuard, HostFileAccessPolicy, InfraError, MemoryClipboardBackend,
+    SystemClipboardPort, SystemControlAdapter, SystemControlBackend,
 };
 use ghostdesk_protocol::CodecCapabilities;
 use ghostdesk_transport::{EndpointConfig, IrohTransportEndpoint};
@@ -192,6 +199,15 @@ impl InputInjector for OrderedInjector {
     fn update_displays(&mut self, _displays: Vec<DisplayInfo>) {}
 }
 
+/// Turns a small readable number into a sequence that no real clipboard reaches.
+///
+/// Design: on macOS some tests here put remote files on the real pasteboard, and the app remembers
+/// that change count for the whole process as its own copy. A fresh machine starts counting near
+/// zero, so a fake clipboard with small numbers could be taken for that copy and skipped.
+const fn fake_seq(number: u64) -> u64 {
+    (1 << 40) + number
+}
+
 struct DelayedReadBackend {
     seq: AtomicU64,
     delay_ms: Mutex<u64>,
@@ -201,7 +217,7 @@ struct DelayedReadBackend {
 impl DelayedReadBackend {
     fn new() -> Self {
         Self {
-            seq: AtomicU64::new(1),
+            seq: AtomicU64::new(fake_seq(1)),
             delay_ms: Mutex::new(0),
             slot: Mutex::new(None),
         }
@@ -535,5 +551,873 @@ async fn host_waits_for_pending_clipboard_write_before_injecting_paste_key() -> 
         "host must flush clipboard write before injecting paste key"
     );
     harness.shutdown().await;
+    Ok(())
+}
+
+struct FaultInjectingFilesBackend {
+    seq: AtomicU64,
+    text_slot: Mutex<Option<ClipboardPayload>>,
+    files_slot: Mutex<Vec<std::path::PathBuf>>,
+    fail_files_once: AtomicBool,
+}
+
+impl FaultInjectingFilesBackend {
+    fn new(seq: u64) -> Self {
+        Self {
+            seq: AtomicU64::new(fake_seq(seq)),
+            text_slot: Mutex::new(None),
+            files_slot: Mutex::new(Vec::new()),
+            fail_files_once: AtomicBool::new(false),
+        }
+    }
+
+    fn copy_files(&self, seq: u64, files: Vec<std::path::PathBuf>) {
+        *self.files_slot.lock().unwrap_or_else(|p| p.into_inner()) = files;
+        self.seq.store(fake_seq(seq), Ordering::SeqCst);
+    }
+}
+
+impl ClipboardBackend for FaultInjectingFilesBackend {
+    fn read_raw(&self) -> Result<Option<ClipboardPayload>, InfraError> {
+        Ok(self
+            .text_slot
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone())
+    }
+
+    fn write_raw(&self, payload: &ClipboardPayload) -> Result<(), InfraError> {
+        *self.text_slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(payload.clone());
+        self.seq.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn change_sequence(&self) -> Option<u64> {
+        Some(self.seq.load(Ordering::SeqCst))
+    }
+
+    fn read_files_raw(&self) -> Result<Vec<std::path::PathBuf>, InfraError> {
+        if self.fail_files_once.swap(false, Ordering::AcqRel) {
+            return Err(InfraError::Clipboard {
+                reason: "simulated busy clipboard".to_owned(),
+            });
+        }
+        Ok(self
+            .files_slot
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone())
+    }
+}
+
+struct LockFreePanicSysBackend {
+    seq: Arc<AtomicU64>,
+    armed: AtomicBool,
+    awaiting_first_seq_on_tick: AtomicBool,
+    panicked_once: AtomicBool,
+    fell_through_before_recovery: AtomicBool,
+    recovered_after_panic: AtomicBool,
+}
+
+impl LockFreePanicSysBackend {
+    fn new(seq: Arc<AtomicU64>) -> Self {
+        Self {
+            seq,
+            armed: AtomicBool::new(false),
+            awaiting_first_seq_on_tick: AtomicBool::new(false),
+            panicked_once: AtomicBool::new(false),
+            fell_through_before_recovery: AtomicBool::new(false),
+            recovered_after_panic: AtomicBool::new(false),
+        }
+    }
+
+    fn arm_next_blocking_panic(&self) {
+        self.awaiting_first_seq_on_tick
+            .store(true, Ordering::SeqCst);
+        self.armed.store(true, Ordering::SeqCst);
+    }
+}
+
+impl ClipboardBackend for LockFreePanicSysBackend {
+    fn read_raw(&self) -> Result<Option<ClipboardPayload>, InfraError> {
+        Ok(None)
+    }
+
+    fn write_raw(&self, _payload: &ClipboardPayload) -> Result<(), InfraError> {
+        Ok(())
+    }
+
+    fn change_sequence(&self) -> Option<u64> {
+        let cur = self.seq.load(Ordering::SeqCst);
+        if self.armed.load(Ordering::SeqCst) {
+            if self
+                .awaiting_first_seq_on_tick
+                .swap(false, Ordering::SeqCst)
+            {
+                return Some(cur);
+            }
+            if self.armed.swap(false, Ordering::SeqCst) {
+                self.panicked_once.store(true, Ordering::SeqCst);
+                panic!("simulated panic in the clipboard file task, to test the JoinError branch");
+            }
+        }
+        Some(cur)
+    }
+
+    fn read_files_raw(&self) -> Result<Vec<std::path::PathBuf>, InfraError> {
+        if self.panicked_once.load(Ordering::SeqCst) {
+            self.recovered_after_panic.store(true, Ordering::SeqCst);
+        }
+        Ok(Vec::new())
+    }
+}
+
+struct ObservedTextBackend {
+    seq: Arc<AtomicU64>,
+    text_slot: Mutex<Option<ClipboardPayload>>,
+    sys: Arc<LockFreePanicSysBackend>,
+}
+
+impl ClipboardBackend for ObservedTextBackend {
+    fn read_raw(&self) -> Result<Option<ClipboardPayload>, InfraError> {
+        if self.sys.panicked_once.load(Ordering::SeqCst)
+            && !self.sys.recovered_after_panic.load(Ordering::SeqCst)
+        {
+            self.sys
+                .fell_through_before_recovery
+                .store(true, Ordering::SeqCst);
+        }
+        Ok(self
+            .text_slot
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone())
+    }
+
+    fn write_raw(&self, payload: &ClipboardPayload) -> Result<(), InfraError> {
+        *self.text_slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(payload.clone());
+        self.seq.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn change_sequence(&self) -> Option<u64> {
+        Some(self.seq.load(Ordering::SeqCst))
+    }
+}
+
+#[test]
+fn legacy_collect_offered_files_since_retries_and_resets_text_dedup() -> TestResult {
+    let temp = TempDir::new()?;
+    let cfg_root = temp.path().join("cfg");
+    let work = temp.path().join("work");
+    std::fs::create_dir_all(&cfg_root)?;
+    std::fs::create_dir_all(&work)?;
+    let shared = work.join("report.txt");
+    let vault = cfg_root.join("vault.toml");
+    std::fs::write(&shared, b"report")?;
+    std::fs::write(&vault, b"secret")?;
+
+    let backend = Arc::new(FaultInjectingFilesBackend::new(10));
+    backend.copy_files(10, vec![shared.clone(), vault.clone()]);
+    let clipboard = SystemClipboardPort::with_backend(backend.clone());
+    let file_guard = HostFileAccessGuard::with_policy(HostFileAccessPolicy {
+        forbidden_roots: vec![cfg_root],
+        allowed_roots: None,
+        session_trust: FileSessionTrust::AssistPin,
+        allow_assist_file_transfer: false,
+    });
+
+    let mut last_files_seq = None;
+    let mut last_polled_seq = Some(fake_seq(9));
+    let outbound = ClipboardOutboundGuard::new();
+    let text_a = blake3::hash(b"T:alpha");
+    let mut last_sent = Some((outbound.generation(), text_a));
+
+    backend.fail_files_once.store(true, Ordering::Release);
+    let mut candidate = last_files_seq;
+    assert_eq!(
+        collect_offered_clipboard_files_since(&clipboard, &mut candidate, Some(&file_guard)),
+        LegacyClipboardFilesOutcome::RetryLater
+    );
+    assert_eq!(candidate, None);
+    assert!(
+        file_guard
+            .authorize(&shared, FileAccessOperation::ReadDownload)
+            .is_err()
+    );
+
+    let mut attempt1 = last_files_seq;
+    match collect_offered_clipboard_files_since(&clipboard, &mut attempt1, Some(&file_guard)) {
+        LegacyClipboardFilesOutcome::Offered(files) => {
+            assert_eq!(files.len(), 1);
+            assert_eq!(files[0].file_name, "report.txt");
+        }
+        other => panic!("the first read must return Offered, got {other:?}"),
+    }
+    assert_eq!(attempt1, Some(fake_seq(10)));
+    assert_eq!(last_files_seq, None);
+    assert!(outbound.is_duplicate(last_sent, text_a));
+
+    let mut attempt2 = last_files_seq;
+    match collect_offered_clipboard_files_since(&clipboard, &mut attempt2, Some(&file_guard)) {
+        LegacyClipboardFilesOutcome::Offered(files) => {
+            assert_eq!(files.len(), 1);
+            assert_eq!(files[0].file_name, "report.txt");
+        }
+        other => panic!(
+            "the same sequence number must be readable again after a failed send, got {other:?}"
+        ),
+    }
+    assert!(
+        file_guard
+            .authorize(&vault, FileAccessOperation::ReadDownload)
+            .is_err()
+    );
+
+    commit_file_offer_sent(
+        &mut last_files_seq,
+        &mut last_polled_seq,
+        &mut last_sent,
+        attempt2,
+        Some(fake_seq(10)),
+    );
+    assert_eq!(last_files_seq, Some(fake_seq(10)));
+    assert_eq!(last_polled_seq, Some(fake_seq(10)));
+    assert!(last_sent.is_none());
+    assert!(!outbound.is_duplicate(last_sent, text_a));
+
+    backend.copy_files(11, vec![vault]);
+    let mut filtered_cursor = last_files_seq;
+    assert_eq!(
+        collect_offered_clipboard_files_since(&clipboard, &mut filtered_cursor, Some(&file_guard)),
+        LegacyClipboardFilesOutcome::Empty
+    );
+    assert_eq!(filtered_cursor, Some(fake_seq(11)));
+    assert!(
+        file_guard
+            .authorize(&shared, FileAccessOperation::ReadDownload)
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn prepare_commit_whitelist_separation_and_post_read_gate() -> TestResult {
+    let temp = TempDir::new()?;
+    let old_file = temp.path().join("old.txt");
+    let new_file = temp.path().join("new.txt");
+    std::fs::write(&old_file, b"old")?;
+    std::fs::write(&new_file, b"new")?;
+
+    let file_guard = HostFileAccessGuard::with_policy(HostFileAccessPolicy {
+        forbidden_roots: Vec::new(),
+        allowed_roots: None,
+        session_trust: FileSessionTrust::AssistPin,
+        allow_assist_file_transfer: false,
+    });
+    let accepted_old = file_guard.replace_clipboard_offered_files(std::slice::from_ref(&old_file));
+    assert_eq!(accepted_old.len(), 1);
+
+    let backend = Arc::new(FaultInjectingFilesBackend::new(20));
+    backend.copy_files(20, vec![new_file.clone()]);
+    let clipboard = SystemClipboardPort::with_backend(backend);
+
+    let mut cursor = None;
+    let prepared =
+        match prepare_offered_clipboard_files_since(&clipboard, &mut cursor, Some(&file_guard)) {
+            PreparedLegacyClipboardFilesOutcome::Prepared(prep) => prep,
+            other => panic!("expected Prepared, got {other:?}"),
+        };
+    assert_eq!(prepared.files().len(), 1);
+    assert!(
+        file_guard
+            .authorize(&old_file, FileAccessOperation::ReadDownload)
+            .is_ok()
+    );
+    assert!(
+        file_guard
+            .authorize(&new_file, FileAccessOperation::ReadDownload)
+            .is_err(),
+        "prepare must never change the allowlist"
+    );
+
+    assert_eq!(
+        evaluate_clipboard_slow_read_gate(false, Some(20), Some(20)),
+        ClipboardPostReadGate::Cancelled
+    );
+    assert_eq!(
+        evaluate_clipboard_slow_read_gate(true, Some(20), Some(21)),
+        ClipboardPostReadGate::RetryLater
+    );
+    assert_eq!(
+        evaluate_clipboard_slow_read_gate(true, Some(20), Some(20)),
+        ClipboardPostReadGate::Proceed
+    );
+
+    prepared.commit_whitelist(Some(&file_guard));
+    assert!(
+        file_guard
+            .authorize(&new_file, FileAccessOperation::ReadDownload)
+            .is_ok(),
+        "the new file must be allowed after an explicit commit_whitelist"
+    );
+    assert!(
+        file_guard
+            .authorize(&old_file, FileAccessOperation::ReadDownload)
+            .is_err(),
+        "committing a new allowlist must replace the old one atomically"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn viewer_pump_skips_spawn_blocking_join_error_and_recovers_next_tick() -> TestResult {
+    let host_backend = Arc::new(MemoryClipboardBackend::new());
+    let host_clip: Arc<dyn ClipboardPort> =
+        Arc::new(SystemClipboardPort::with_backend(host_backend.clone()));
+    let shared_seq = Arc::new(AtomicU64::new(fake_seq(1)));
+    let sys_backend = Arc::new(LockFreePanicSysBackend::new(Arc::clone(&shared_seq)));
+    let text_backend = Arc::new(ObservedTextBackend {
+        seq: Arc::clone(&shared_seq),
+        text_slot: Mutex::new(None),
+        sys: Arc::clone(&sys_backend),
+    });
+    let viewer_clip: Arc<dyn ClipboardPort> =
+        Arc::new(SystemClipboardPort::with_backend(text_backend.clone()));
+    let viewer_sys = Arc::new(SystemClipboardPort::with_backend(sys_backend.clone()));
+    let harness = ClipboardHarness::connect(
+        host_clip,
+        viewer_clip,
+        Some(viewer_sys),
+        Arc::new(|_| {
+            Ok(Box::new(OrderedInjector {
+                log: Arc::new(Mutex::new(Vec::new())),
+            }))
+        }),
+    )
+    .await?;
+
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let expected = ClipboardPayload::Text("after-join-error-recovery".to_owned());
+    *text_backend
+        .text_slot
+        .lock()
+        .unwrap_or_else(|p| p.into_inner()) = Some(expected.clone());
+    // As if another test had just put remote files on a real clipboard with a low change count.
+    ghostdesk_infrastructure::record_virtual_clipboard_sequence(2);
+    sys_backend.arm_next_blocking_panic();
+    shared_seq.store(fake_seq(2), Ordering::SeqCst);
+
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let mut delivered = false;
+    while Instant::now() < deadline {
+        if host_backend.read_raw().ok().flatten().as_ref() == Some(&expected) {
+            delivered = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    harness.shutdown().await;
+
+    assert!(
+        sys_backend.panicked_once.load(Ordering::SeqCst),
+        "the test did not trigger the spawn_blocking panic"
+    );
+    assert!(
+        !sys_backend
+            .fell_through_before_recovery
+            .load(Ordering::SeqCst),
+        "a JoinError in spawn_blocking must not fall through to the text branch"
+    );
+    assert!(
+        delivered,
+        "after a JoinError the round was not skipped, or syncing did not recover on the next tick"
+    );
+    Ok(())
+}
+
+#[derive(Default)]
+struct RecordingHostClipboardBackend {
+    writes: Mutex<Vec<ClipboardPayload>>,
+}
+
+impl ClipboardBackend for RecordingHostClipboardBackend {
+    fn read_raw(&self) -> Result<Option<ClipboardPayload>, InfraError> {
+        Ok(None)
+    }
+
+    fn write_raw(&self, payload: &ClipboardPayload) -> Result<(), InfraError> {
+        self.writes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(payload.clone());
+        Ok(())
+    }
+
+    fn change_sequence(&self) -> Option<u64> {
+        Some(1)
+    }
+}
+
+#[tokio::test]
+async fn desktop_prepaste_skips_offered_file_seq_and_syncs_new_text_seq() -> TestResult {
+    assert!(should_skip_poll_for_same_seq(Some(10), Some(10)));
+    assert!(!should_skip_poll_for_same_seq(Some(0), Some(0)));
+    assert!(!should_skip_poll_for_same_seq(Some(11), Some(10)));
+    assert!(!should_skip_poll_for_same_seq(None, Some(10)));
+
+    assert!(should_skip_pre_paste_for_offered_files(Some(10), 10));
+    assert!(!should_skip_pre_paste_for_offered_files(Some(0), 0));
+    assert!(!should_skip_pre_paste_for_offered_files(Some(11), 10));
+    assert!(!should_skip_pre_paste_for_offered_files(None, 10));
+
+    let temp = TempDir::new()?;
+    let shared_file = temp.path().join("bundle.txt");
+    std::fs::write(&shared_file, b"bundle")?;
+
+    let host_backend = Arc::new(RecordingHostClipboardBackend::default());
+    let host_clip: Arc<dyn ClipboardPort> =
+        Arc::new(SystemClipboardPort::with_backend(host_backend.clone()));
+    let viewer_backend = Arc::new(FaultInjectingFilesBackend::new(1));
+    let mixed_text = ClipboardPayload::Text(shared_file.to_string_lossy().into_owned());
+    let viewer_sys = Arc::new(SystemClipboardPort::with_backend(viewer_backend.clone()));
+    let injected_keys = Arc::new(Mutex::new(Vec::new()));
+    let injector_log = Arc::clone(&injected_keys);
+    let harness = ClipboardHarness::connect(
+        host_clip,
+        Arc::clone(&viewer_sys) as Arc<dyn ClipboardPort>,
+        Some(Arc::clone(&viewer_sys)),
+        Arc::new(move |_| {
+            Ok(Box::new(OrderedInjector {
+                log: Arc::clone(&injector_log),
+            }))
+        }),
+    )
+    .await?;
+
+    let caps_deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < caps_deadline {
+        if harness
+            .viewer
+            .remote_capabilities_ext()
+            .is_some_and(|ext| ext.supports(ghostdesk_protocol::FEAT_BIDIR_VIRTUAL_FILE_TREE))
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    *viewer_backend
+        .text_slot
+        .lock()
+        .unwrap_or_else(|p| p.into_inner()) = Some(mixed_text.clone());
+    viewer_backend.copy_files(10, vec![shared_file]);
+    let offer_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < offer_deadline {
+        if harness.viewer.last_offered_file_seq() == fake_seq(10) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let observed_file_seq = harness.viewer.last_offered_file_seq();
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    harness.bridge.pre_paste_clipboard_sync();
+    harness
+        .bridge
+        .send_reliable_input(ReliableInputEvent::Key {
+            scancode: 0x2f,
+            hid_usage: Some(0x19),
+            state: KeyState::Pressed,
+            modifiers: ModifierFlags(ModifierFlags::CTRL),
+        })?;
+    let key1_deadline = Instant::now() + Duration::from_secs(2);
+    while injected_keys
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .is_empty()
+    {
+        assert!(
+            Instant::now() < key1_deadline,
+            "the seq 10 paste key never reached the host (cannot confirm that paste_sync_now ran)"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let writes_during_file_seq = host_backend
+        .writes
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let fresh_text = ClipboardPayload::Text("fresh-text-seq-11".to_owned());
+    *viewer_backend
+        .text_slot
+        .lock()
+        .unwrap_or_else(|p| p.into_inner()) = Some(fresh_text.clone());
+    viewer_backend.copy_files(11, Vec::new());
+    harness.bridge.pre_paste_clipboard_sync();
+    harness
+        .bridge
+        .send_reliable_input(ReliableInputEvent::Key {
+            scancode: 0x2f,
+            hid_usage: Some(0x19),
+            state: KeyState::Pressed,
+            modifiers: ModifierFlags(ModifierFlags::CTRL),
+        })?;
+    let mut delivered_fresh = false;
+    while Instant::now() < deadline {
+        let key_count = injected_keys
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .len();
+        if key_count >= 2
+            && host_backend
+                .writes
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .contains(&fresh_text)
+            && harness.viewer.last_offered_file_seq() == 0
+        {
+            delivered_fresh = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    harness.shutdown().await;
+
+    assert_eq!(
+        observed_file_seq,
+        fake_seq(10),
+        "the first tick with mixed formats must really send the file offer and record sequence 10"
+    );
+    assert!(
+        !writes_during_file_seq.contains(&mixed_text),
+        "polling and pre-paste sync must not resend mixed text for the offered file sequence 10, got: {writes_during_file_seq:?}"
+    );
+    assert!(
+        delivered_fresh,
+        "new text with sequence 11 must reach the host and reset last_offered_file_seq"
+    );
+    Ok(())
+}
+
+struct OneShotBarrier {
+    armed: AtomicBool,
+    entered: Mutex<bool>,
+    entered_cv: std::sync::Condvar,
+    released: Mutex<bool>,
+    released_cv: std::sync::Condvar,
+}
+
+impl OneShotBarrier {
+    fn disarmed() -> Self {
+        Self {
+            armed: AtomicBool::new(false),
+            entered: Mutex::new(false),
+            entered_cv: std::sync::Condvar::new(),
+            released: Mutex::new(false),
+            released_cv: std::sync::Condvar::new(),
+        }
+    }
+
+    fn arm(&self) {
+        *self.entered.lock().unwrap_or_else(|p| p.into_inner()) = false;
+        *self.released.lock().unwrap_or_else(|p| p.into_inner()) = false;
+        self.armed.store(true, Ordering::Release);
+    }
+
+    fn is_armed(&self) -> bool {
+        self.armed.load(Ordering::Acquire)
+    }
+
+    fn pause_once(&self) {
+        if !self.armed.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        *self.entered.lock().unwrap_or_else(|p| p.into_inner()) = true;
+        self.entered_cv.notify_all();
+        let mut released = self.released.lock().unwrap_or_else(|p| p.into_inner());
+        while !*released {
+            let (guard, timeout) = self
+                .released_cv
+                .wait_timeout(released, Duration::from_secs(3))
+                .unwrap_or_else(|p| p.into_inner());
+            released = guard;
+            if timeout.timed_out() {
+                break;
+            }
+        }
+    }
+
+    fn wait_entered(&self) {
+        let mut entered = self.entered.lock().unwrap_or_else(|p| p.into_inner());
+        while !*entered {
+            let (guard, timeout) = self
+                .entered_cv
+                .wait_timeout(entered, Duration::from_secs(3))
+                .unwrap_or_else(|p| p.into_inner());
+            entered = guard;
+            assert!(
+                !timeout.timed_out(),
+                "timed out waiting for the test barrier"
+            );
+        }
+    }
+
+    fn release(&self) {
+        *self.released.lock().unwrap_or_else(|p| p.into_inner()) = true;
+        self.released_cv.notify_all();
+    }
+}
+
+struct BarrierMixedDesktopBackend {
+    seq: AtomicU64,
+    text_slot: Mutex<Option<ClipboardPayload>>,
+    files_slot: Mutex<Vec<std::path::PathBuf>>,
+    poll_thread: Mutex<Option<std::thread::ThreadId>>,
+    skip_poll_seq_calls: AtomicU64,
+    file_barrier: Arc<OneShotBarrier>,
+    prepaste_barrier: Arc<OneShotBarrier>,
+}
+
+impl ClipboardBackend for BarrierMixedDesktopBackend {
+    fn read_raw(&self) -> Result<Option<ClipboardPayload>, InfraError> {
+        self.prepaste_barrier.pause_once();
+        Ok(self
+            .text_slot
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone())
+    }
+
+    fn write_raw(&self, payload: &ClipboardPayload) -> Result<(), InfraError> {
+        *self.text_slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(payload.clone());
+        self.seq.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn change_sequence(&self) -> Option<u64> {
+        let should_pause = {
+            let mut slot = self.poll_thread.lock().unwrap_or_else(|p| p.into_inner());
+            if *slot == Some(std::thread::current().id()) {
+                if self.skip_poll_seq_calls.load(Ordering::Acquire) > 0 {
+                    self.skip_poll_seq_calls.fetch_sub(1, Ordering::AcqRel);
+                    false
+                } else {
+                    *slot = None;
+                    true
+                }
+            } else {
+                false
+            }
+        };
+        if should_pause {
+            self.file_barrier.pause_once();
+        }
+        Some(self.seq.load(Ordering::SeqCst))
+    }
+
+    fn read_files_raw(&self) -> Result<Vec<std::path::PathBuf>, InfraError> {
+        let files = self
+            .files_slot
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if !files.is_empty() && self.file_barrier.is_armed() {
+            self.skip_poll_seq_calls.store(1, Ordering::Release);
+            *self.poll_thread.lock().unwrap_or_else(|p| p.into_inner()) =
+                Some(std::thread::current().id());
+        }
+        Ok(files)
+    }
+}
+
+#[tokio::test]
+async fn desktop_prepaste_arbiter_blocks_stale_text_after_concurrent_file_offer() -> TestResult {
+    use ghostdesk_infrastructure::platform::clipboard_privacy::PRE_PASTE_SYNC_BUDGET;
+
+    let temp = TempDir::new()?;
+    let shared_file = temp.path().join("desktop_raced.txt");
+    std::fs::write(&shared_file, b"desktop-raced")?;
+
+    let host_backend = Arc::new(RecordingHostClipboardBackend::default());
+    let host_clip: Arc<dyn ClipboardPort> =
+        Arc::new(SystemClipboardPort::with_backend(host_backend.clone()));
+    let file_barrier = Arc::new(OneShotBarrier::disarmed());
+    let prepaste_barrier = Arc::new(OneShotBarrier::disarmed());
+    let viewer_backend = Arc::new(BarrierMixedDesktopBackend {
+        seq: AtomicU64::new(fake_seq(1)),
+        text_slot: Mutex::new(None),
+        files_slot: Mutex::new(Vec::new()),
+        poll_thread: Mutex::new(None),
+        skip_poll_seq_calls: AtomicU64::new(0),
+        file_barrier: Arc::clone(&file_barrier),
+        prepaste_barrier: Arc::clone(&prepaste_barrier),
+    });
+    let viewer_sys = Arc::new(SystemClipboardPort::with_backend(viewer_backend.clone()));
+    let injected_keys = Arc::new(Mutex::new(Vec::new()));
+    let injector_log = Arc::clone(&injected_keys);
+    let harness = ClipboardHarness::connect(
+        host_clip,
+        Arc::clone(&viewer_sys) as Arc<dyn ClipboardPort>,
+        Some(Arc::clone(&viewer_sys)),
+        Arc::new(move |_| {
+            Ok(Box::new(OrderedInjector {
+                log: Arc::clone(&injector_log),
+            }))
+        }),
+    )
+    .await?;
+
+    let caps_deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < caps_deadline {
+        if harness
+            .viewer
+            .remote_capabilities_ext()
+            .is_some_and(|ext| ext.supports(ghostdesk_protocol::FEAT_BIDIR_VIRTUAL_FILE_TREE))
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let mixed_text = ClipboardPayload::Text(shared_file.to_string_lossy().into_owned());
+    file_barrier.arm();
+    prepaste_barrier.arm();
+    *viewer_backend
+        .text_slot
+        .lock()
+        .unwrap_or_else(|p| p.into_inner()) = Some(mixed_text.clone());
+    *viewer_backend
+        .files_slot
+        .lock()
+        .unwrap_or_else(|p| p.into_inner()) = vec![shared_file];
+    viewer_backend.seq.store(fake_seq(10), Ordering::SeqCst);
+
+    let fb = Arc::clone(&file_barrier);
+    tokio::task::spawn_blocking(move || fb.wait_entered()).await?;
+    assert_eq!(harness.viewer.last_offered_file_seq(), 0);
+
+    harness.bridge.pre_paste_clipboard_sync();
+    harness
+        .bridge
+        .send_reliable_input(ReliableInputEvent::Key {
+            scancode: 0x2f,
+            hid_usage: Some(0x19),
+            state: KeyState::Pressed,
+            modifiers: ModifierFlags(ModifierFlags::CTRL),
+        })?;
+    let pb = Arc::clone(&prepaste_barrier);
+    tokio::task::spawn_blocking(move || pb.wait_entered()).await?;
+    let prepaste_blocked_at = Instant::now();
+
+    file_barrier.release();
+    let offer_deadline = Instant::now() + Duration::from_secs(2);
+    while harness.viewer.last_offered_file_seq() != fake_seq(10) {
+        assert!(
+            Instant::now() < offer_deadline,
+            "the desktop file offer for seq 10 was not sent"
+        );
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+
+    let blocked_elapsed = prepaste_blocked_at.elapsed();
+    prepaste_barrier.release();
+    assert!(
+        blocked_elapsed < PRE_PASTE_SYNC_BUDGET,
+        "releasing the desktop sync barrier took {blocked_elapsed:?}, over the budget, so an early timeout cannot be ruled out"
+    );
+
+    let key_deadline = Instant::now() + Duration::from_secs(2);
+    while injected_keys
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .is_empty()
+    {
+        assert!(
+            Instant::now() < key_deadline,
+            "the paste key was not forwarded after the pre-paste sync finished"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let writes = host_backend
+        .writes
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
+    harness.shutdown().await;
+
+    assert!(
+        !writes.contains(&mixed_text),
+        "the send lock must keep pre-paste sync from sending ClipboardUpdate for the same sequence, got: {writes:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn legacy_whitelist_rollback_preserves_a_and_ignores_post_clear_rollback() -> TestResult {
+    let temp = TempDir::new()?;
+    let file_a = temp.path().join("a.txt");
+    let file_b = temp.path().join("b.txt");
+    std::fs::write(&file_a, b"alpha")?;
+    std::fs::write(&file_b, b"bravo")?;
+
+    let file_guard = HostFileAccessGuard::with_policy(HostFileAccessPolicy {
+        forbidden_roots: Vec::new(),
+        allowed_roots: None,
+        session_trust: FileSessionTrust::AssistPin,
+        allow_assist_file_transfer: false,
+    });
+    let backend = Arc::new(FaultInjectingFilesBackend::new(30));
+    backend.copy_files(30, vec![file_a.clone()]);
+    let clipboard = SystemClipboardPort::with_backend(backend.clone());
+
+    let mut cursor = None;
+    let prep_a =
+        match prepare_offered_clipboard_files_since(&clipboard, &mut cursor, Some(&file_guard)) {
+            PreparedLegacyClipboardFilesOutcome::Prepared(prep) => prep,
+            other => panic!("expected A to return Prepared, got {other:?}"),
+        };
+    let _rb_a = prep_a
+        .commit_whitelist_with_rollback(Some(&file_guard))
+        .expect("rollback A");
+
+    backend.copy_files(31, vec![file_b.clone()]);
+    let mut candidate_cursor = cursor;
+    let prep_b = match prepare_offered_clipboard_files_since(
+        &clipboard,
+        &mut candidate_cursor,
+        Some(&file_guard),
+    ) {
+        PreparedLegacyClipboardFilesOutcome::Prepared(prep) => prep,
+        other => panic!("expected B to return Prepared, got {other:?}"),
+    };
+    let rb_b = prep_b
+        .commit_whitelist_with_rollback(Some(&file_guard))
+        .expect("rollback B");
+    assert!(file_guard.rollback_clipboard_offered_files(rb_b));
+    assert!(
+        file_guard
+            .authorize(&file_a, FileAccessOperation::ReadDownload)
+            .is_ok()
+    );
+    assert!(
+        file_guard
+            .authorize(&file_b, FileAccessOperation::ReadDownload)
+            .is_err()
+    );
+
+    let rb_b2 = prep_b
+        .commit_whitelist_with_rollback(Some(&file_guard))
+        .expect("rollback B2");
+    file_guard.clear_clipboard_offered_files();
+    assert!(!file_guard.rollback_clipboard_offered_files(rb_b2));
+    assert!(
+        file_guard
+            .authorize(&file_a, FileAccessOperation::ReadDownload)
+            .is_err()
+    );
     Ok(())
 }

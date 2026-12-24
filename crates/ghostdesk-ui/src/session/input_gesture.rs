@@ -1,11 +1,13 @@
 //! @author kongweiguang
 
+use std::time::Instant;
+
 use ghostdesk_application::{KeyState, ModifierFlags, NormalizedCoord, ReliableInputEvent, hid};
 use ghostdesk_domain::AccessMode;
 use gpui_kit::{Modifiers, MouseButton as GpuiMouseButton, ScrollDelta, TouchPhase};
 
 use super::{InputBridge, TrackedKey, hid_to_wire_scancode, map_mouse_button};
-use crate::session::video_canvas::map_scroll_delta_to_wheel;
+use crate::WheelSystemScrollScale;
 
 pub const PINCH_MICRO_STEPS_PER_UNIT: f32 = 600.0;
 
@@ -160,10 +162,47 @@ impl InputBridge {
         access_mode: AccessMode,
         streaming: bool,
     ) -> Vec<ReliableInputEvent> {
+        self.on_scroll_with_scale(
+            delta,
+            event_modifiers,
+            access_mode,
+            streaming,
+            WheelSystemScrollScale::identity(),
+        )
+    }
+
+    pub fn on_scroll_with_scale(
+        &mut self,
+        delta: ScrollDelta,
+        event_modifiers: Modifiers,
+        access_mode: AccessMode,
+        streaming: bool,
+        scale: WheelSystemScrollScale,
+    ) -> Vec<ReliableInputEvent> {
+        self.on_scroll_with_scale_at(
+            delta,
+            event_modifiers,
+            access_mode,
+            streaming,
+            scale,
+            Instant::now(),
+        )
+    }
+
+    pub fn on_scroll_with_scale_at(
+        &mut self,
+        delta: ScrollDelta,
+        event_modifiers: Modifiers,
+        access_mode: AccessMode,
+        streaming: bool,
+        scale: WheelSystemScrollScale,
+        now: Instant,
+    ) -> Vec<ReliableInputEvent> {
         if !streaming || access_mode == AccessMode::ViewOnly {
+            self.wheel_accumulator.reset();
             return Vec::new();
         }
-        let Some(wheel) = map_scroll_delta_to_wheel(delta) else {
+        let Some(wheel) = self.wheel_accumulator.push_at(delta, scale, now) else {
             return Vec::new();
         };
 

@@ -4,6 +4,12 @@
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 #[cfg(windows)]
+#[path = "win_controlled_banner_avoidance.rs"]
+mod controlled_banner_avoidance;
+#[cfg(windows)]
+#[path = "win_controlled_banner_geometry.rs"]
+mod controlled_banner_geometry;
+#[cfg(windows)]
 #[path = "win_controlled_banner_input.rs"]
 mod controlled_banner_input;
 #[cfg(windows)]
@@ -14,11 +20,15 @@ mod controlled_banner_subclass;
 mod layout;
 
 #[cfg(windows)]
+pub(crate) use layout::{BannerAnchorCallback, set_host_controlled_banner_anchor_callback};
+#[cfg(windows)]
 pub use layout::{
     TaggedConsumptionSnapshot, active_host_controlled_banner_local_press_generation,
-    configure_host_controlled_banner_native_window, host_controlled_banner_tagged_consumed_count,
+    apply_host_controlled_banner_layout, configure_host_controlled_banner_native_window,
+    host_controlled_banner_tagged_consumed_count,
     host_controlled_banner_tagged_consumption_snapshot, is_host_controlled_banner_input_installed,
-    position_host_controlled_banner_initial, show_host_controlled_banner_no_activate,
+    position_host_controlled_banner_initial, position_host_controlled_banner_initial_with_prefs,
+    reset_host_controlled_banner_avoidance, show_host_controlled_banner_no_activate,
     take_host_controlled_banner_action_authorization,
     take_host_controlled_banner_action_authorization_for_generation,
 };
@@ -159,10 +169,80 @@ pub(crate) fn controlled_banner_window_hwnd(window: &gpui_kit::Window) -> Option
     resolve_verified_gpui_hwnd(window).map(|hwnd| hwnd as isize)
 }
 
+#[cfg(any(target_os = "macos", test))]
+pub(crate) const MAC_BANNER_BOTTOM_MARGIN_PT: f64 = 16.0;
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn compute_mac_banner_bottom_center_origin(
+    visible_x: f64,
+    visible_y: f64,
+    visible_w: f64,
+    visible_h: f64,
+    win_w: f64,
+    win_h: f64,
+    margin: f64,
+) -> (f64, f64) {
+    let finite_or_zero = |v: f64| if v.is_finite() { v } else { 0.0 };
+    let finite_non_neg = |v: f64| if v.is_finite() { v.max(0.0) } else { 0.0 };
+    let vx = finite_or_zero(visible_x);
+    let vy = finite_or_zero(visible_y);
+    let vw = finite_non_neg(visible_w);
+    let vh = finite_non_neg(visible_h);
+    let ww = finite_non_neg(win_w);
+    let wh = finite_non_neg(win_h);
+    let safe_margin = finite_non_neg(margin);
+    let max_x = (vx + vw - ww).max(vx);
+    let x = (vx + (vw - ww) * 0.5).clamp(vx, max_x);
+    let max_y = (vy + vh - wh).max(vy);
+    let y = (vy + safe_margin).clamp(vy, max_y);
+    (x, y)
+}
+
 #[cfg(windows)]
-pub(crate) fn position_host_controlled_banner_window_initial(window: &gpui_kit::Window) -> bool {
+pub(crate) fn position_host_controlled_banner_window_initial(
+    window: &gpui_kit::Window,
+    collapsed: bool,
+    anchor: Option<crate::controlled_banner_prefs::ControlledBannerAnchor>,
+) -> bool {
+    resolve_verified_gpui_hwnd(window).is_some_and(|hwnd| {
+        position_host_controlled_banner_initial_with_prefs(hwnd as isize, collapsed, anchor)
+    })
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn position_host_controlled_banner_window_initial(
+    window: &gpui_kit::Window,
+    _collapsed: bool,
+    _anchor: Option<crate::controlled_banner_prefs::ControlledBannerAnchor>,
+) -> bool {
+    crate::mac_window_ops::position_controlled_banner_initial(window)
+}
+
+#[cfg(windows)]
+pub(crate) fn apply_host_controlled_banner_window_layout(
+    window: &gpui_kit::Window,
+    collapsed: bool,
+    anchor: Option<crate::controlled_banner_prefs::ControlledBannerAnchor>,
+) -> bool {
     resolve_verified_gpui_hwnd(window)
-        .is_some_and(|hwnd| position_host_controlled_banner_initial(hwnd as isize))
+        .is_some_and(|hwnd| apply_host_controlled_banner_layout(hwnd as isize, collapsed, anchor))
+}
+
+#[cfg(windows)]
+pub(crate) fn set_host_controlled_banner_window_anchor_callback(
+    window: &gpui_kit::Window,
+    callback: Option<BannerAnchorCallback>,
+) {
+    if let Some(hwnd) = resolve_verified_gpui_hwnd(window) {
+        set_host_controlled_banner_anchor_callback(hwnd as isize, callback);
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn reset_host_controlled_banner_window_avoidance(window: &gpui_kit::Window) {
+    if let Some(hwnd) = resolve_verified_gpui_hwnd(window) {
+        reset_host_controlled_banner_avoidance(hwnd as isize);
+    }
 }
 
 #[cfg(windows)]
@@ -181,8 +261,7 @@ pub fn configure_host_controlled_banner_window(window: &gpui_kit::Window) -> boo
     }
     #[cfg(target_os = "macos")]
     {
-        crate::mac_window_ops::configure_controlled_banner(window);
-        true
+        crate::mac_window_ops::configure_controlled_banner(window)
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     {

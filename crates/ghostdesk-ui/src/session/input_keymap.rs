@@ -274,6 +274,7 @@ impl InputBridge {
         self.modifiers = Modifiers::none();
         self.pinch_accumulator = 0.0;
         self.synthetic_pinch_modifier = None;
+        self.wheel_accumulator.reset();
     }
 
     pub(super) fn release_all_for_guard(&mut self) -> Vec<ReliableInputEvent> {
@@ -308,6 +309,7 @@ impl InputBridge {
         self.modifiers = Modifiers::none();
         self.pinch_accumulator = 0.0;
         self.synthetic_pinch_modifier = None;
+        self.wheel_accumulator.reset();
         events.push(ReliableInputEvent::ReleaseAllModifiers);
         events
     }

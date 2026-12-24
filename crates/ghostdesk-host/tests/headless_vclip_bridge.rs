@@ -23,12 +23,14 @@ use ghostdesk_host::{
     host_file_security::build_headless_file_access_guard,
     host_net_diag::HOST_EXT_FEATURE_BITS,
     session_vclip_bridge::{
+        VirtualClipboardCollectContext, VirtualClipboardCollectOutcome,
         WindowedBulkVirtualFileSource, build_tree_virtual_descriptors,
-        collect_virtual_clipboard_tree_offer,
+        collect_virtual_clipboard_tree_offer, collect_virtual_clipboard_tree_offer_since,
+        collect_virtual_clipboard_tree_offer_since_with_rollback, commit_file_offer_sent,
     },
 };
 use ghostdesk_infrastructure::{
-    FileAccessOperation, SystemClipboardPort,
+    ClipboardBackend, ClipboardOutboundGuard, FileAccessOperation, InfraError, SystemClipboardPort,
     platform::{
         clipboard_files::MemoryClipboardBackend,
         virtual_file_source::{VirtualFileChunkSource, VirtualFileError},
@@ -340,4 +342,479 @@ fn collect_virtual_clipboard_tree_offer_filters_vault_and_populates_legacy_white
             .is_err(),
         "sensitive vault.toml must be excluded from tree offer and whitelist"
     );
+}
+
+struct ConfigurableFilesBackend {
+    seq: Mutex<u64>,
+    files: Mutex<Vec<std::path::PathBuf>>,
+    fail_files: AtomicBool,
+    bump_seq_on_read: Mutex<Option<u64>>,
+}
+
+impl ConfigurableFilesBackend {
+    fn new(seq: u64, files: Vec<std::path::PathBuf>) -> Self {
+        Self {
+            seq: Mutex::new(seq),
+            files: Mutex::new(files),
+            fail_files: AtomicBool::new(false),
+            bump_seq_on_read: Mutex::new(None),
+        }
+    }
+
+    fn set_seq(&self, seq: u64) {
+        *self.seq.lock().unwrap_or_else(|p| p.into_inner()) = seq;
+    }
+
+    fn set_files(&self, files: Vec<std::path::PathBuf>) {
+        *self.files.lock().unwrap_or_else(|p| p.into_inner()) = files;
+    }
+}
+
+impl ClipboardBackend for ConfigurableFilesBackend {
+    fn read_raw(&self) -> Result<Option<ghostdesk_application::ClipboardPayload>, InfraError> {
+        Ok(None)
+    }
+
+    fn write_raw(
+        &self,
+        _payload: &ghostdesk_application::ClipboardPayload,
+    ) -> Result<(), InfraError> {
+        Ok(())
+    }
+
+    fn change_sequence(&self) -> Option<u64> {
+        Some(*self.seq.lock().unwrap_or_else(|p| p.into_inner()))
+    }
+
+    fn read_files_raw(&self) -> Result<Vec<std::path::PathBuf>, InfraError> {
+        if self.fail_files.load(Ordering::Acquire) {
+            return Err(InfraError::Clipboard {
+                reason: "simulated briefly busy system clipboard".to_owned(),
+            });
+        }
+        let files = self.files.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        if let Some(next_seq) = self
+            .bump_seq_on_read
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+        {
+            *self.seq.lock().unwrap_or_else(|p| p.into_inner()) = next_seq;
+        }
+        Ok(files)
+    }
+}
+
+#[test]
+fn collect_virtual_clipboard_tree_offer_since_covers_outcomes_and_dedup_reset() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let cfg_root = temp.path().join("cfg");
+    let downloads = cfg_root.join("downloads");
+    let work = temp.path().join("work");
+    std::fs::create_dir_all(&downloads).expect("mkdir downloads");
+    std::fs::create_dir_all(&work).expect("mkdir work");
+    let shared = work.join("doc.txt");
+    let vault = cfg_root.join("vault.toml");
+    std::fs::write(&shared, b"payload").expect("write shared");
+    std::fs::write(&vault, b"secret").expect("write vault");
+
+    let backend = Arc::new(ConfigurableFilesBackend::new(1, vec![shared.clone()]));
+    let clipboard = SystemClipboardPort::with_backend(backend.clone());
+    let file_guard = build_headless_file_access_guard(
+        Some(&cfg_root),
+        &downloads,
+        false,
+        AuthMethod::TemporaryPin,
+        false,
+    );
+    let shelf = VirtualClipboardShelf::new();
+    let peer_caps = PeerCapabilitiesExtInfo {
+        feature_bits: FEAT_BIDIR_VIRTUAL_FILE_TREE,
+        hw_encode: false,
+        capture_backend: String::new(),
+    };
+    let mut cursor = None;
+
+    backend.fail_files.store(true, Ordering::Release);
+    let ctx = VirtualClipboardCollectContext {
+        clipboard: &clipboard,
+        file_guard: &file_guard,
+        shelf: &shelf,
+        peer_caps: &peer_caps,
+        expected_seq: Some(1),
+    };
+    assert!(matches!(
+        collect_virtual_clipboard_tree_offer_since(&ctx, &mut cursor, || true, |op| Some(op())),
+        VirtualClipboardCollectOutcome::RetryLater
+    ));
+    assert_eq!(cursor, None);
+    assert!(
+        file_guard
+            .authorize(&shared, FileAccessOperation::ReadDownload)
+            .is_err()
+    );
+    assert!(
+        shelf
+            .authorize_stream_source(&shared.to_string_lossy())
+            .is_err()
+    );
+
+    backend.fail_files.store(false, Ordering::Release);
+    assert!(matches!(
+        collect_virtual_clipboard_tree_offer_since(&ctx, &mut cursor, || false, |op| Some(op())),
+        VirtualClipboardCollectOutcome::Cancelled
+    ));
+    assert_eq!(cursor, None);
+    assert!(matches!(
+        collect_virtual_clipboard_tree_offer_since(&ctx, &mut cursor, || true, |_| None),
+        VirtualClipboardCollectOutcome::Cancelled
+    ));
+    assert_eq!(cursor, None);
+    assert!(
+        file_guard
+            .authorize(&shared, FileAccessOperation::ReadDownload)
+            .is_err()
+    );
+
+    *backend
+        .bump_seq_on_read
+        .lock()
+        .unwrap_or_else(|p| p.into_inner()) = Some(2);
+    assert!(matches!(
+        collect_virtual_clipboard_tree_offer_since(&ctx, &mut cursor, || true, |op| Some(op())),
+        VirtualClipboardCollectOutcome::RetryLater
+    ));
+    assert_eq!(cursor, None);
+    assert!(
+        file_guard
+            .authorize(&shared, FileAccessOperation::ReadDownload)
+            .is_err()
+    );
+
+    let ctx_seq2 = VirtualClipboardCollectContext {
+        expected_seq: Some(2),
+        ..ctx
+    };
+    let outcome = collect_virtual_clipboard_tree_offer_since(
+        &ctx_seq2,
+        &mut cursor,
+        || true,
+        |op| Some(op()),
+    );
+    assert!(matches!(outcome, VirtualClipboardCollectOutcome::Offer(_)));
+    assert_eq!(cursor, Some(2));
+    assert!(
+        file_guard
+            .authorize(&shared, FileAccessOperation::ReadDownload)
+            .is_ok()
+    );
+
+    let outbound = ClipboardOutboundGuard::new();
+    let text_a = blake3::hash(b"T:alpha");
+    let mut last_files_seq = None;
+    let mut last_polled_seq = Some(1);
+    let mut last_sent = Some((outbound.generation(), text_a));
+    assert!(outbound.is_duplicate(last_sent, text_a));
+    commit_file_offer_sent(
+        &mut last_files_seq,
+        &mut last_polled_seq,
+        &mut last_sent,
+        cursor,
+        Some(2),
+    );
+    assert_eq!(last_files_seq, Some(2));
+    assert_eq!(last_polled_seq, Some(2));
+    assert!(last_sent.is_none());
+    assert!(
+        !outbound.is_duplicate(last_sent, text_a),
+        "a sent file offer must reset text deduplication, so the text A that follows is delivered again"
+    );
+
+    backend.set_files(vec![vault]);
+    backend.set_seq(3);
+    let ctx_seq3 = VirtualClipboardCollectContext {
+        expected_seq: Some(3),
+        ..ctx
+    };
+    assert!(matches!(
+        collect_virtual_clipboard_tree_offer_since(
+            &ctx_seq3,
+            &mut cursor,
+            || true,
+            |op| Some(op())
+        ),
+        VirtualClipboardCollectOutcome::Empty
+    ));
+    assert_eq!(cursor, Some(3));
+    assert!(
+        file_guard
+            .authorize(&shared, FileAccessOperation::ReadDownload)
+            .is_err(),
+        "a batch of sensitive files must clear the old allowlist once a valid generation commits"
+    );
+
+    backend.set_files(Vec::new());
+    backend.set_seq(4);
+    let ctx_seq4 = VirtualClipboardCollectContext {
+        expected_seq: Some(4),
+        ..ctx
+    };
+    assert!(matches!(
+        collect_virtual_clipboard_tree_offer_since(
+            &ctx_seq4,
+            &mut cursor,
+            || true,
+            |op| Some(op())
+        ),
+        VirtualClipboardCollectOutcome::Empty
+    ));
+    assert_eq!(cursor, Some(4));
+}
+
+#[test]
+fn vclip_collect_drift_and_send_failure_revoke_only_candidate_b() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let cfg_root = temp.path().join("cfg");
+    let downloads = cfg_root.join("downloads");
+    let work = temp.path().join("work");
+    std::fs::create_dir_all(&downloads).expect("mkdir downloads");
+    std::fs::create_dir_all(&work).expect("mkdir work");
+    let file_a = work.join("a.txt");
+    let file_b = work.join("b.txt");
+    std::fs::write(&file_a, b"alpha").expect("write a");
+    std::fs::write(&file_b, b"bravo").expect("write b");
+    let canonical_a = std::fs::canonicalize(&file_a).expect("canonical a");
+    let canonical_b = std::fs::canonicalize(&file_b).expect("canonical b");
+
+    let backend = Arc::new(ConfigurableFilesBackend::new(1, vec![file_a.clone()]));
+    let clipboard = SystemClipboardPort::with_backend(backend.clone());
+    let file_guard = build_headless_file_access_guard(
+        Some(&cfg_root),
+        &downloads,
+        false,
+        AuthMethod::TemporaryPin,
+        false,
+    );
+    let shelf = VirtualClipboardShelf::new();
+    let peer_caps = PeerCapabilitiesExtInfo {
+        feature_bits: FEAT_BIDIR_VIRTUAL_FILE_TREE,
+        hw_encode: false,
+        capture_backend: String::new(),
+    };
+    let mut cursor = None;
+
+    let ctx_a = VirtualClipboardCollectContext {
+        clipboard: &clipboard,
+        file_guard: &file_guard,
+        shelf: &shelf,
+        peer_caps: &peer_caps,
+        expected_seq: Some(1),
+    };
+    let (outcome_a, offer_a, _rb_a) = collect_virtual_clipboard_tree_offer_since_with_rollback(
+        &ctx_a,
+        &mut cursor,
+        || true,
+        |op| Some(op()),
+    );
+    assert!(matches!(
+        outcome_a,
+        VirtualClipboardCollectOutcome::Offer(_)
+    ));
+    assert!(offer_a.is_some());
+    assert!(
+        file_guard
+            .authorize(&file_a, FileAccessOperation::ReadDownload)
+            .is_ok()
+    );
+
+    backend.set_files(vec![file_b.clone()]);
+    for round in 2..8_u64 {
+        backend.set_seq(round);
+        let mut candidate_cursor = cursor;
+        let ctx_b = VirtualClipboardCollectContext {
+            clipboard: &clipboard,
+            file_guard: &file_guard,
+            shelf: &shelf,
+            peer_caps: &peer_caps,
+            expected_seq: Some(round),
+        };
+        let (outcome_b, offer_b, rb_b) = collect_virtual_clipboard_tree_offer_since_with_rollback(
+            &ctx_b,
+            &mut candidate_cursor,
+            || true,
+            |op| Some(op()),
+        );
+        assert!(matches!(
+            outcome_b,
+            VirtualClipboardCollectOutcome::Offer(_)
+        ));
+        let offer_id_b = offer_b.expect("offer id for B");
+        let rollback_b = rb_b.expect("rollback token for B");
+        assert!(shelf.revoke_offer(offer_id_b));
+        assert!(file_guard.rollback_clipboard_offered_files(rollback_b));
+        assert!(
+            file_guard
+                .authorize(&file_b, FileAccessOperation::ReadDownload)
+                .is_err()
+        );
+        assert!(
+            shelf
+                .authorize_stream_source(&canonical_b.to_string_lossy())
+                .is_err()
+        );
+        assert!(
+            file_guard
+                .authorize(&file_a, FileAccessOperation::ReadDownload)
+                .is_ok()
+        );
+        assert!(
+            shelf
+                .authorize_stream_source(&canonical_a.to_string_lossy())
+                .is_ok()
+        );
+    }
+}
+
+#[test]
+fn host_four_slot_shelf_keeps_a_when_candidate_e_fails_or_drifts() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let cfg_root = temp.path().join("cfg");
+    let downloads = cfg_root.join("downloads");
+    let work = temp.path().join("work");
+    std::fs::create_dir_all(&downloads).expect("mkdir downloads");
+    std::fs::create_dir_all(&work).expect("mkdir work");
+    let make_file = |name: &str| {
+        let p = work.join(name);
+        std::fs::write(&p, format!("host-{name}")).expect("write host file");
+        p
+    };
+    let files = [
+        make_file("slot_a.bin"),
+        make_file("slot_b.bin"),
+        make_file("slot_c.bin"),
+        make_file("slot_d.bin"),
+        make_file("slot_e.bin"),
+    ];
+    let canonical: Vec<std::path::PathBuf> = files
+        .iter()
+        .map(|p| std::fs::canonicalize(p).expect("canonical file"))
+        .collect();
+    let backend = Arc::new(ConfigurableFilesBackend::new(1, vec![files[0].clone()]));
+    let clipboard = SystemClipboardPort::with_backend(backend.clone());
+    let file_guard = build_headless_file_access_guard(
+        Some(&cfg_root),
+        &downloads,
+        false,
+        AuthMethod::TemporaryPin,
+        false,
+    );
+    let shelf = VirtualClipboardShelf::new();
+    let peer_caps = PeerCapabilitiesExtInfo {
+        feature_bits: FEAT_BIDIR_VIRTUAL_FILE_TREE,
+        hw_encode: false,
+        capture_backend: String::new(),
+    };
+
+    let mut cursor = None;
+    for (idx, file) in files[..4].iter().enumerate() {
+        let seq = (idx + 1) as u64;
+        backend.set_files(vec![file.clone()]);
+        backend.set_seq(seq);
+        let ctx = VirtualClipboardCollectContext {
+            clipboard: &clipboard,
+            file_guard: &file_guard,
+            shelf: &shelf,
+            peer_caps: &peer_caps,
+            expected_seq: Some(seq),
+        };
+        let (outcome, offer_id, _rb) = collect_virtual_clipboard_tree_offer_since_with_rollback(
+            &ctx,
+            &mut cursor,
+            || true,
+            |op| Some(op()),
+        );
+        assert!(matches!(outcome, VirtualClipboardCollectOutcome::Offer(_)));
+        let id = offer_id.expect("offer id");
+        assert!(shelf.confirm_offer(id));
+    }
+
+    backend.set_files(vec![files[4].clone()]);
+    for round in 5..8_u64 {
+        backend.set_seq(round);
+        let mut candidate_cursor = cursor;
+        let ctx_e = VirtualClipboardCollectContext {
+            clipboard: &clipboard,
+            file_guard: &file_guard,
+            shelf: &shelf,
+            peer_caps: &peer_caps,
+            expected_seq: Some(round),
+        };
+        let (outcome_e, offer_e, rb_e) = collect_virtual_clipboard_tree_offer_since_with_rollback(
+            &ctx_e,
+            &mut candidate_cursor,
+            || true,
+            |op| Some(op()),
+        );
+        assert!(matches!(
+            outcome_e,
+            VirtualClipboardCollectOutcome::Offer(_)
+        ));
+        let offer_id_e = offer_e.expect("offer id for E");
+        let rollback_e = rb_e.expect("rollback token for E");
+        if round == 7 {
+            let _guard = shelf.guard_pending_offer(offer_id_e);
+        } else {
+            assert!(shelf.revoke_offer(offer_id_e));
+        }
+        assert!(file_guard.rollback_clipboard_offered_files(rollback_e));
+        assert!(
+            shelf
+                .authorize_stream_source(&canonical[4].to_string_lossy())
+                .is_err(),
+            "the failed candidate E must not stay on the shelf"
+        );
+        for (slot_idx, path) in canonical[..4].iter().enumerate() {
+            assert!(
+                shelf
+                    .authorize_stream_source(&path.to_string_lossy())
+                    .is_ok(),
+                "failed candidate E in round {round} must not push out the confirmed slot {slot_idx}"
+            );
+        }
+    }
+
+    backend.set_seq(8);
+    let ctx_e_ok = VirtualClipboardCollectContext {
+        clipboard: &clipboard,
+        file_guard: &file_guard,
+        shelf: &shelf,
+        peer_caps: &peer_caps,
+        expected_seq: Some(8),
+    };
+    let (outcome_e_ok, offer_e_ok, _rb_ok) =
+        collect_virtual_clipboard_tree_offer_since_with_rollback(
+            &ctx_e_ok,
+            &mut cursor,
+            || true,
+            |op| Some(op()),
+        );
+    assert!(matches!(
+        outcome_e_ok,
+        VirtualClipboardCollectOutcome::Offer(_)
+    ));
+    let id_ok = offer_e_ok.expect("offer id for confirmed E");
+    assert!(shelf.confirm_offer(id_ok));
+    assert!(
+        shelf
+            .authorize_stream_source(&canonical[0].to_string_lossy())
+            .is_err(),
+        "the oldest slot A must be evicted after candidate E is confirmed"
+    );
+    for path in &canonical[1..5] {
+        assert!(
+            shelf
+                .authorize_stream_source(&path.to_string_lossy())
+                .is_ok()
+        );
+    }
 }

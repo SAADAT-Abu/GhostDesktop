@@ -470,6 +470,7 @@ pub(crate) async fn start_viewer_pipelines(
         let t_clip = Arc::clone(&transport);
         let c_clip = cancel.clone();
         let sess_clip = Arc::clone(session);
+        sess_clip.last_offered_file_seq.store(0, Ordering::Release);
         tasks.push(tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_millis(250));
             let mut last_polled_seq: Option<u64> = None;
@@ -479,7 +480,9 @@ pub(crate) async fn start_viewer_pipelines(
                 tokio::select! {
                     _ = c_clip.cancelled() => break,
                     _ = interval.tick() => {
-                        if !sess_clip.clipboard_sync.load(Ordering::Relaxed) {
+                        if !sess_clip.clipboard_sync.load(Ordering::Acquire)
+                            || sess_clip.closed_by_user.load(Ordering::Acquire)
+                        {
                             continue;
                         }
                         let seq_before = clipboard.change_sequence();
@@ -493,49 +496,146 @@ pub(crate) async fn start_viewer_pipelines(
                             let sc = Arc::clone(&sys_clip);
                             let sh = Arc::clone(&local_clip_shelf);
                             let cancelled = c_clip.clone();
+                            let sess_bg = Arc::clone(&sess_clip);
                             let ext_for_msg = remote_ext.clone();
-                            let cursor = last_files_seq;
+                            let sys_seq_before = sys_clip.change_sequence();
+                            let prev_cursor = last_files_seq;
                             let offer = tokio::task::spawn_blocking(move || {
-                                let mut cursor = cursor;
+                                use crate::host_net_diag::{
+                                    ClipboardPostReadGate, evaluate_clipboard_slow_read_gate,
+                                };
+                                let mut cursor = prev_cursor;
                                 let paths = match sc.poll_changed_files_since(&mut cursor) {
                                     Ok(paths) => paths,
                                     Err(error) => {
-                                        tracing::warn!(%error, "Failed to read the controller clipboard file; waiting for the next round to retry");
-                                        None
+                                        tracing::warn!(%error, "Could not read the viewer's clipboard files; trying again in the next round");
+                                        return (prev_cursor, None, true);
                                     }
                                 };
-                                let message = paths.filter(|paths| !paths.is_empty()).and_then(|paths| {
-                                    let snap = sh.offer_paths(&paths);
-                                    if cancelled.is_cancelled() {
-                                        sh.clear_and_withdraw();
-                                        None
+                                let Some(paths) = paths.filter(|paths| !paths.is_empty()) else {
+                                    let live_ok = !cancelled.is_cancelled()
+                                        && sess_bg.clipboard_sync.load(Ordering::Acquire)
+                                        && !sess_bg.closed_by_user.load(Ordering::Acquire);
+                                    return if evaluate_clipboard_slow_read_gate(
+                                        live_ok,
+                                        sys_seq_before,
+                                        sc.change_sequence(),
+                                    ) == ClipboardPostReadGate::Proceed
+                                    {
+                                        (cursor, None, false)
                                     } else {
-                                        snap.to_control_message_for_peer(&ext_for_msg, false)
-                                    }
-                                });
-                                (cursor, message)
+                                        (prev_cursor, None, true)
+                                    };
+                                };
+                                let prepared = sh.prepare_offer_paths(&paths);
+                                let live_ok = !cancelled.is_cancelled()
+                                    && sess_bg.clipboard_sync.load(Ordering::Acquire)
+                                    && !sess_bg.closed_by_user.load(Ordering::Acquire);
+                                if evaluate_clipboard_slow_read_gate(
+                                    live_ok,
+                                    sys_seq_before,
+                                    sc.change_sequence(),
+                                ) != ClipboardPostReadGate::Proceed
+                                {
+                                    return (prev_cursor, None, true);
+                                }
+                                let snapshot = sh.commit_prepared_offer(prepared);
+                                let offer_id = snapshot.offer_id;
+                                let message =
+                                    snapshot.to_control_message_for_peer(&ext_for_msg, false);
+                                if message.is_none() {
+                                    sh.revoke_offer(offer_id);
+                                }
+                                (cursor, message.map(|msg| (offer_id, msg)), false)
                             })
                             .await;
-                            if let Ok((cursor, message)) = offer {
-                                last_files_seq = cursor;
-                                if let Some(offer_msg) = message {
-                                    match send_clipboard_control(&t_clip, &c_clip, "clipboard_offer", &offer_msg).await {
-                                        ghostdesk_application::ClipboardDelivery::Sent => {
-                                            last_polled_seq = seq_before;
-                                            if let Some(seq) = seq_before {
-                                                sess_clip.last_synced_clipboard_seq.store(seq, Ordering::Release);
-                                            }
+                            let (cursor, message, skip_tick) = match offer {
+                                Ok(triple) => triple,
+                                Err(error) => {
+                                    tracing::warn!(%error, "The viewer's clipboard file tree task ended abnormally; skipping this round");
+                                    continue;
+                                }
+                            };
+                            if skip_tick {
+                                continue;
+                            }
+                            if let Some((offer_id, offer_msg)) = message {
+                                let offer_guard = local_clip_shelf.guard_pending_offer(offer_id);
+                                let _send_guard = tokio::select! {
+                                    biased;
+                                    _ = c_clip.cancelled() => {
+                                        offer_guard.revoke();
+                                        break;
+                                    }
+                                    guard = sess_clip.clipboard_send_arbiter.lock() => guard,
+                                };
+                                if c_clip.is_cancelled()
+                                    || !sess_clip.clipboard_sync.load(Ordering::Acquire)
+                                    || sess_clip.closed_by_user.load(Ordering::Acquire)
+                                {
+                                    offer_guard.disarm();
+                                    local_clip_shelf.clear_and_withdraw();
+                                    sess_clip.last_offered_file_seq.store(0, Ordering::Release);
+                                    continue;
+                                }
+                                if sys_clip.change_sequence() != sys_seq_before
+                                    || clipboard.change_sequence() != seq_before
+                                {
+                                    offer_guard.revoke();
+                                    continue;
+                                }
+                                tracing::debug!("The viewer found local clipboard files and is sending ClipboardVirtualFilesOffer");
+                                match send_clipboard_control(&t_clip, &c_clip, "clipboard_offer", &offer_msg).await {
+                                    ghostdesk_application::ClipboardDelivery::Sent => {
+                                        if !offer_guard.confirm() {
                                             continue;
                                         }
-                                        ghostdesk_application::ClipboardDelivery::Failed => continue,
-                                        ghostdesk_application::ClipboardDelivery::Cancelled => break,
+                                        last_files_seq = cursor;
+                                        last_sent = None;
+                                        last_polled_seq = seq_before;
+                                        if let Some(seq) = seq_before {
+                                            sess_clip.last_synced_clipboard_seq.store(seq, Ordering::Release);
+                                        }
+                                        sess_clip.last_offered_file_seq.store(
+                                            sys_seq_before
+                                                .or(seq_before)
+                                                .filter(|&seq| seq != 0)
+                                                .unwrap_or(0),
+                                            Ordering::Release,
+                                        );
+                                        continue;
+                                    }
+                                    ghostdesk_application::ClipboardDelivery::Failed => {
+                                        offer_guard.revoke();
+                                        continue;
+                                    }
+                                    ghostdesk_application::ClipboardDelivery::Cancelled => {
+                                        offer_guard.revoke();
+                                        break;
                                     }
                                 }
                             }
+                            if c_clip.is_cancelled()
+                                || !sess_clip.clipboard_sync.load(Ordering::Acquire)
+                                || sess_clip.closed_by_user.load(Ordering::Acquire)
+                                || sys_clip.change_sequence() != sys_seq_before
+                                || clipboard.change_sequence() != seq_before
+                            {
+                                continue;
+                            }
+                            last_files_seq = cursor;
                         }
                         match clipboard.read().await {
                             Ok(Some(payload)) => {
+                                if c_clip.is_cancelled()
+                                    || !sess_clip.clipboard_sync.load(Ordering::Acquire)
+                                    || sess_clip.closed_by_user.load(Ordering::Acquire)
+                                    || clipboard.change_sequence() != seq_before
+                                {
+                                    continue;
+                                }
                                 local_clip_shelf.clear_and_withdraw();
+                                sess_clip.last_offered_file_seq.store(0, Ordering::Release);
                                 if !ghostdesk_infrastructure::clipboard_payload_fits_control_frame(&payload) {
                                     tracing::warn!(
                                         bytes = ghostdesk_application::clipboard_payload_len(&payload),
@@ -552,11 +652,16 @@ pub(crate) async fn start_viewer_pipelines(
                                     }
                                     continue;
                                 }
-                                match send_clipboard_control(
-                                    &t_clip,
+                                match crate::clipboard_poll_send::send_polled_clipboard(
+                                    &sess_clip.clipboard_send_arbiter,
+                                    t_clip.as_ref(),
                                     &c_clip,
-                                    "clipboard_update",
-                                    &ControlMessage::ClipboardUpdate(payload),
+                                    payload,
+                                    || {
+                                        sess_clip.clipboard_sync.load(Ordering::Acquire)
+                                            && !sess_clip.closed_by_user.load(Ordering::Acquire)
+                                            && clipboard.change_sequence() == seq_before
+                                    },
                                 )
                                 .await
                                 {
@@ -572,6 +677,13 @@ pub(crate) async fn start_viewer_pipelines(
                                 }
                             }
                             Ok(None) => {
+                                if c_clip.is_cancelled()
+                                    || !sess_clip.clipboard_sync.load(Ordering::Acquire)
+                                    || sess_clip.closed_by_user.load(Ordering::Acquire)
+                                    || clipboard.change_sequence() != seq_before
+                                {
+                                    continue;
+                                }
                                 last_polled_seq = seq_before;
                                 if let Some(seq) = seq_before {
                                     sess_clip.last_synced_clipboard_seq.store(seq, Ordering::Release);

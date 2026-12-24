@@ -55,6 +55,18 @@ pub struct HostFileAccessPolicy {
     pub allow_assist_file_transfer: bool,
 }
 
+#[derive(Default)]
+struct OfferedClipboardWhitelist {
+    keys: BTreeSet<String>,
+    revision: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct ClipboardOfferRollback {
+    expected_revision: u64,
+    previous_keys: BTreeSet<String>,
+}
+
 #[derive(Clone)]
 pub struct HostFileAccessGuard {
     forbidden_keys: Vec<String>,
@@ -70,7 +82,7 @@ pub struct HostFileAccessGuard {
     session_trust: FileSessionTrust,
     allow_assist_file_transfer: bool,
     dynamic_assist_toggle: Option<Arc<AtomicBool>>,
-    offered_files: Arc<Mutex<BTreeSet<String>>>,
+    offered_files: Arc<Mutex<OfferedClipboardWhitelist>>,
 }
 
 impl fmt::Debug for HostFileAccessGuard {
@@ -104,7 +116,7 @@ impl HostFileAccessGuard {
             session_trust: policy.session_trust,
             allow_assist_file_transfer: policy.allow_assist_file_transfer,
             dynamic_assist_toggle: None,
-            offered_files: Arc::new(Mutex::new(BTreeSet::new())),
+            offered_files: Arc::new(Mutex::new(OfferedClipboardWhitelist::default())),
         }
     }
 
@@ -306,14 +318,13 @@ impl HostFileAccessGuard {
         Ok(())
     }
 
-    pub fn replace_clipboard_offered_files(&self, paths: &[PathBuf]) -> Vec<PathBuf> {
+    pub fn prepare_clipboard_offered_files(&self, raw_paths: &[PathBuf]) -> Vec<PathBuf> {
         if self.verify_console_identity().is_err() {
-            self.clear_clipboard_offered_files();
             return Vec::new();
         }
         let mut accepted_paths = Vec::new();
         let mut accepted_keys = BTreeSet::new();
-        for raw in paths.iter().take(MAX_OFFERED_CLIPBOARD_FILES) {
+        for raw in raw_paths.iter().take(MAX_OFFERED_CLIPBOARD_FILES) {
             if validate_raw_path_syntax(raw).is_err() {
                 continue;
             }
@@ -328,15 +339,58 @@ impl HostFileAccessGuard {
                 accepted_paths.push(canonical);
             }
         }
-        if let Ok(mut guard) = self.offered_files.lock() {
-            *guard = accepted_keys;
+        accepted_paths
+    }
+
+    pub fn commit_clipboard_offered_files(&self, prepared_canonical: &[PathBuf]) {
+        let _ = self.commit_clipboard_offered_files_with_rollback(prepared_canonical);
+    }
+
+    pub fn commit_clipboard_offered_files_with_rollback(
+        &self,
+        prepared_canonical: &[PathBuf],
+    ) -> Option<ClipboardOfferRollback> {
+        let mut accepted_keys = BTreeSet::new();
+        for path in prepared_canonical.iter().take(MAX_OFFERED_CLIPBOARD_FILES) {
+            if validate_raw_path_syntax(path).is_err() {
+                continue;
+            }
+            let key = canonical_compare_key(path);
+            if !self.is_forbidden_key(&key) {
+                accepted_keys.insert(key);
+            }
         }
+        let mut guard = self.offered_files.lock().ok()?;
+        let previous_keys = std::mem::replace(&mut guard.keys, accepted_keys);
+        guard.revision = guard.revision.wrapping_add(1);
+        Some(ClipboardOfferRollback {
+            expected_revision: guard.revision,
+            previous_keys,
+        })
+    }
+
+    pub fn rollback_clipboard_offered_files(&self, rollback: ClipboardOfferRollback) -> bool {
+        let Ok(mut guard) = self.offered_files.lock() else {
+            return false;
+        };
+        if guard.revision != rollback.expected_revision {
+            return false;
+        }
+        guard.keys = rollback.previous_keys;
+        guard.revision = guard.revision.wrapping_add(1);
+        true
+    }
+
+    pub fn replace_clipboard_offered_files(&self, paths: &[PathBuf]) -> Vec<PathBuf> {
+        let accepted_paths = self.prepare_clipboard_offered_files(paths);
+        self.commit_clipboard_offered_files(&accepted_paths);
         accepted_paths
     }
 
     pub fn clear_clipboard_offered_files(&self) {
         if let Ok(mut guard) = self.offered_files.lock() {
-            guard.clear();
+            guard.keys.clear();
+            guard.revision = guard.revision.wrapping_add(1);
         }
     }
 
@@ -353,7 +407,7 @@ impl HostFileAccessGuard {
                 .offered_files
                 .lock()
                 .ok()
-                .is_some_and(|set| set.contains(&key))
+                .is_some_and(|state| state.keys.contains(&key))
     }
 
     pub fn with_dynamic_assist_toggle(mut self, toggle: Arc<AtomicBool>) -> Self {
@@ -388,7 +442,7 @@ impl HostFileAccessGuard {
                     .offered_files
                     .lock()
                     .ok()
-                    .is_some_and(|set| !set.is_empty());
+                    .is_some_and(|state| !state.keys.is_empty());
             if !may_match_offer {
                 return Err(InfraError::PermissionDenied {
                     action: "file_access",
@@ -417,7 +471,7 @@ impl HostFileAccessGuard {
                 .offered_files
                 .lock()
                 .ok()
-                .is_some_and(|set| set.contains(&key))
+                .is_some_and(|state| state.keys.contains(&key))
         {
             return Ok(canonical);
         }

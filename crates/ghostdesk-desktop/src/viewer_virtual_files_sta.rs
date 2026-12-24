@@ -257,12 +257,19 @@ impl crate::session_bridge::DesktopSessionBridge {
             return;
         };
         let deadline = tokio::time::Instant::now() + PRE_PASTE_SYNC_BUDGET;
-        let current_seq = sys_clip
+        let seq_before_read = sys_clip
             .as_ref()
             .and_then(|sc| sc.peek_change_sequence())
-            .or_else(|| self.session.clipboard.as_ref()?.change_sequence());
+            .or_else(|| trait_clip.change_sequence());
+        let offered_file_seq = self.session.last_offered_file_seq.load(Ordering::Acquire);
+        if crate::host_net_diag::should_skip_pre_paste_for_offered_files(
+            seq_before_read,
+            offered_file_seq,
+        ) {
+            return;
+        }
 
-        let maybe_payload = match sys_clip {
+        let maybe_payload = match sys_clip.as_ref() {
             Some(sc) => {
                 let budget = deadline.saturating_duration_since(tokio::time::Instant::now());
                 tokio::time::timeout(budget, sc.sync_before_paste(None, budget))
@@ -290,6 +297,32 @@ impl crate::session_bridge::DesktopSessionBridge {
             );
             return;
         }
+        let Ok(_send_guard) =
+            tokio::time::timeout_at(deadline, self.session.clipboard_send_arbiter.lock()).await
+        else {
+            tracing::warn!(
+                "The clipboard sync before pasting timed out waiting to send; still forwarding the key press"
+            );
+            return;
+        };
+        if !self.session.clipboard_sync.load(Ordering::Acquire)
+            || self.session.closed_by_user.load(Ordering::Acquire)
+        {
+            return;
+        }
+        let current_seq = sys_clip
+            .as_ref()
+            .and_then(|sc| sc.peek_change_sequence())
+            .or_else(|| trait_clip.change_sequence());
+        let current_offered_file_seq = self.session.last_offered_file_seq.load(Ordering::Acquire);
+        if current_seq != seq_before_read
+            || crate::host_net_diag::should_skip_pre_paste_for_offered_files(
+                current_seq,
+                current_offered_file_seq,
+            )
+        {
+            return;
+        }
         let msg = ControlMessage::ClipboardUpdate(payload);
         let mut sent = self
             .session
@@ -304,6 +337,14 @@ impl crate::session_bridge::DesktopSessionBridge {
             self.session
                 .last_synced_clipboard_seq
                 .store(seq, Ordering::Release);
+            if current_offered_file_seq != 0 && current_offered_file_seq != seq {
+                let _ = self.session.last_offered_file_seq.compare_exchange(
+                    current_offered_file_seq,
+                    0,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
+            }
         }
     }
 

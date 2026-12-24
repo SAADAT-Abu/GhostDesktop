@@ -481,6 +481,17 @@ impl FileTransferView {
         }
     }
 
+    pub(crate) fn copy_transfer_path(&mut self, path: &str, cx: &mut Context<Self>) {
+        match self.bridge.copy_to_clipboard(path) {
+            Ok(()) => self.show_notice(NoticeKind::Success, format!("Copied path: {path}"), cx),
+            Err(err) => self.show_notice(
+                NoticeKind::Error,
+                format!("Could not copy the path: {err}"),
+                cx,
+            ),
+        }
+    }
+
     fn pane(&self, side: FilePaneSide) -> &FilePaneState {
         match side {
             FilePaneSide::Local => &self.local_pane,

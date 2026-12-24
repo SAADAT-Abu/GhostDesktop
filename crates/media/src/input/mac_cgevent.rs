@@ -37,6 +37,8 @@ pub const DEFAULT_MAC_DOUBLE_CLICK_RADIUS_PT: f64 = 5.0;
 /// Number of macOS scroll lines per discrete scroll notch.
 pub const MAC_SCROLL_LINES_PER_NOTCH: i32 = 3;
 
+pub const MAC_WHEEL_RESET_TIMEOUT: Duration = Duration::from_millis(300);
+
 /// Apple `CGEventFlags` authoritative modifier bit mask constants.
 pub const CG_EVENT_FLAG_ALPHA_SHIFT: u64 = 0x0001_0000;
 pub const CG_EVENT_FLAG_SHIFT: u64 = 0x0002_0000;
@@ -345,6 +347,100 @@ pub struct MacScrollAction {
     pub clear_shift_flag: bool,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct MacHighResWheelAccumulator {
+    rem_x: i32,
+    rem_y: i32,
+    last_activity: Option<Instant>,
+    last_shift_mapped: bool,
+}
+
+impl MacHighResWheelAccumulator {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn reset(&mut self) {
+        self.rem_x = 0;
+        self.rem_y = 0;
+        self.last_activity = None;
+        self.last_shift_mapped = false;
+    }
+
+    pub fn compute_action(
+        &mut self,
+        delta_x: i16,
+        delta_y: i16,
+        high_resolution: bool,
+        shift_held: bool,
+    ) -> Option<MacScrollAction> {
+        self.compute_action_at(
+            delta_x,
+            delta_y,
+            high_resolution,
+            shift_held,
+            Instant::now(),
+        )
+    }
+
+    pub fn compute_action_at(
+        &mut self,
+        delta_x: i16,
+        delta_y: i16,
+        high_resolution: bool,
+        shift_held: bool,
+        now: Instant,
+    ) -> Option<MacScrollAction> {
+        if delta_x == 0 && delta_y == 0 {
+            return None;
+        }
+        if let Some(last) = self.last_activity
+            && now.saturating_duration_since(last) > MAC_WHEEL_RESET_TIMEOUT
+        {
+            self.reset();
+        }
+
+        let (eff_x, eff_y, clear_shift_flag) = if shift_held && delta_x == 0 && delta_y != 0 {
+            (delta_y, 0, true)
+        } else {
+            (delta_x, delta_y, false)
+        };
+        if clear_shift_flag != self.last_shift_mapped {
+            self.rem_x = 0;
+            self.rem_y = 0;
+            self.last_shift_mapped = clear_shift_flag;
+        }
+
+        self.last_activity = Some(now);
+        if !high_resolution {
+            if eff_x != 0 {
+                self.rem_x = 0;
+            }
+            if eff_y != 0 {
+                self.rem_y = 0;
+            }
+            return Some(MacScrollAction {
+                unit: MacScrollUnit::Line,
+                wheel_y: i32::from(eff_y).saturating_mul(MAC_SCROLL_LINES_PER_NOTCH),
+                wheel_x: i32::from(eff_x).saturating_mul(MAC_SCROLL_LINES_PER_NOTCH),
+                clear_shift_flag,
+            });
+        }
+
+        let wheel_x = accumulate_high_res_axis(&mut self.rem_x, eff_x);
+        let wheel_y = accumulate_high_res_axis(&mut self.rem_y, eff_y);
+        if wheel_x == 0 && wheel_y == 0 {
+            return None;
+        }
+        Some(MacScrollAction {
+            unit: MacScrollUnit::Pixel,
+            wheel_y,
+            wheel_x,
+            clear_shift_flag,
+        })
+    }
+}
+
 /// Computes the macOS `Pixel`/`Line` scroll step per the protocol `MouseWheel` contract, handling
 /// `Shift+Scroll` horizontal scrolling:
 /// - `high_resolution == false`: discrete scroll notches (`+/-1`), mapped to `Line` units (`3`
@@ -359,50 +455,28 @@ pub fn compute_mac_scroll_action(
     high_resolution: bool,
     shift_held: bool,
 ) -> Option<MacScrollAction> {
-    if delta_x == 0 && delta_y == 0 {
-        return None;
-    }
-    let (unit, mut wheel_x, mut wheel_y) = if high_resolution {
-        (
-            MacScrollUnit::Pixel,
-            scale_high_res_wheel_to_pixels(delta_x),
-            scale_high_res_wheel_to_pixels(delta_y),
-        )
-    } else {
-        (
-            MacScrollUnit::Line,
-            i32::from(delta_x).saturating_mul(MAC_SCROLL_LINES_PER_NOTCH),
-            i32::from(delta_y).saturating_mul(MAC_SCROLL_LINES_PER_NOTCH),
-        )
-    };
-
-    let mut clear_shift_flag = false;
-    if shift_held && wheel_x == 0 && wheel_y != 0 {
-        wheel_x = wheel_y;
-        wheel_y = 0;
-        clear_shift_flag = true;
-    }
-
-    Some(MacScrollAction {
-        unit,
-        wheel_y,
-        wheel_x,
-        clear_shift_flag,
-    })
+    MacHighResWheelAccumulator::new().compute_action_at(
+        delta_x,
+        delta_y,
+        high_resolution,
+        shift_held,
+        Instant::now(),
+    )
 }
 
-/// Converts a `1/120` fine scroll delta into a pixel step, guaranteeing any non-zero microstep
-/// produces at least a `+/-1` pixel response.
-fn scale_high_res_wheel_to_pixels(delta: i16) -> i32 {
+fn accumulate_high_res_axis(remainder: &mut i32, delta: i16) -> i32 {
     if delta == 0 {
         return 0;
     }
-    let scaled = (i32::from(delta) * 12) / 120;
-    if scaled == 0 {
-        if delta > 0 { 1 } else { -1 }
-    } else {
-        scaled
+    if *remainder != 0 && (*remainder > 0) != (delta > 0) {
+        *remainder = 0;
     }
+    let numerator = i32::from(delta)
+        .saturating_mul(12)
+        .saturating_add(*remainder);
+    let pixels = numerator / 120;
+    *remainder = numerator % 120;
+    pixels
 }
 
 /// Splits any UTF-8 text by extended grapheme clusters and packs it into several UTF-16 chunks,
@@ -542,9 +616,9 @@ mod platform {
     };
 
     use super::{
-        CG_EVENT_FLAG_SHIFT, MacLogicalDisplayRect, MacModifierTracker, MacMouseLifecycle,
-        MouseEventKind, MouseEventPlan, build_authoritative_cg_flags, chunk_unicode_for_cgevent,
-        compose_cg_flags, compute_mac_scroll_action, map_normalized_to_mac_logical_point,
+        CG_EVENT_FLAG_SHIFT, MacHighResWheelAccumulator, MacLogicalDisplayRect, MacModifierTracker,
+        MacMouseLifecycle, MouseEventKind, MouseEventPlan, build_authoritative_cg_flags,
+        chunk_unicode_for_cgevent, compose_cg_flags, map_normalized_to_mac_logical_point,
     };
 
     type CfTypeRef = *const c_void;
@@ -704,6 +778,7 @@ mod platform {
         mouse_state: MacMouseLifecycle,
         pressed_keycodes: HashSet<u16>,
         modifier_tracker: MacModifierTracker,
+        wheel_accumulator: MacHighResWheelAccumulator,
         held_modifiers: ModifierFlags,
         caps_lock_on: bool,
         ax_trusted_cache: Option<(Instant, bool)>,
@@ -738,6 +813,7 @@ mod platform {
                 mouse_state: MacMouseLifecycle::new(initial_cursor),
                 pressed_keycodes: HashSet::new(),
                 modifier_tracker: MacModifierTracker::default(),
+                wheel_accumulator: MacHighResWheelAccumulator::new(),
                 held_modifiers: ModifierFlags::default(),
                 caps_lock_on,
                 ax_trusted_cache: None,
@@ -1107,9 +1183,12 @@ mod platform {
                     high_resolution,
                 } => {
                     let shift_held = self.held_modifiers.contains(ModifierFlags::SHIFT);
-                    let Some(action) =
-                        compute_mac_scroll_action(*delta_x, *delta_y, *high_resolution, shift_held)
-                    else {
+                    let Some(action) = self.wheel_accumulator.compute_action(
+                        *delta_x,
+                        *delta_y,
+                        *high_resolution,
+                        shift_held,
+                    ) else {
                         return Ok(());
                     };
                     let wheel_count = if action.wheel_x != 0 { 2 } else { 1 };
@@ -1189,6 +1268,7 @@ mod platform {
             // 1. first release every ordinary non-modifier key not yet released
             let held: Vec<u16> = self.pressed_keycodes.drain().collect();
             self.modifier_tracker.reset();
+            self.wheel_accumulator.reset();
             self.held_modifiers = ModifierFlags::default();
             for kc in held {
                 if !ALL_MAC_MODIFIER_KEYCODES.contains(&kc) {

@@ -58,22 +58,193 @@ pub fn build_tree_virtual_descriptors(
     (descriptors, valid_entries)
 }
 
+pub enum VirtualClipboardCollectOutcome {
+    Offer(ControlMessage),
+    Empty,
+    RetryLater,
+    Cancelled,
+}
+
+pub struct VirtualClipboardCollectContext<'a> {
+    pub clipboard: &'a SystemClipboardPort,
+    pub file_guard: &'a HostFileAccessGuard,
+    pub shelf: &'a VirtualClipboardShelf,
+    pub peer_caps: &'a PeerCapabilitiesExtInfo,
+    pub expected_seq: Option<u64>,
+}
+
+pub fn commit_file_offer_sent(
+    last_files_seq: &mut Option<u64>,
+    last_polled_seq: &mut Option<u64>,
+    last_sent: &mut Option<(u64, blake3::Hash)>,
+    candidate_files_seq: Option<u64>,
+    seq_before: Option<u64>,
+) {
+    *last_files_seq = candidate_files_seq;
+    *last_polled_seq = seq_before;
+    *last_sent = None;
+}
+
+pub fn collect_virtual_clipboard_tree_offer_since_with_rollback(
+    ctx: &VirtualClipboardCollectContext<'_>,
+    cursor: &mut Option<u64>,
+    can_commit: impl FnOnce() -> bool,
+    in_commit_lock: impl FnOnce(
+        &mut dyn FnMut() -> VirtualClipboardCollectOutcome,
+    ) -> Option<VirtualClipboardCollectOutcome>,
+) -> (
+    VirtualClipboardCollectOutcome,
+    Option<u64>,
+    Option<ghostdesk_infrastructure::ClipboardOfferRollback>,
+) {
+    let prev_cursor = *cursor;
+    let seq_before = ctx.expected_seq.or_else(|| ctx.clipboard.change_sequence());
+    let raw_paths: Vec<PathBuf> = match ctx.clipboard.poll_changed_files_since(cursor) {
+        Ok(Some(paths)) if !paths.is_empty() => paths,
+        Ok(_) => {
+            if !can_commit() {
+                *cursor = prev_cursor;
+                return (VirtualClipboardCollectOutcome::Cancelled, None, None);
+            }
+            if ctx.clipboard.change_sequence() != seq_before {
+                *cursor = prev_cursor;
+                return (VirtualClipboardCollectOutcome::RetryLater, None, None);
+            }
+            return (VirtualClipboardCollectOutcome::Empty, None, None);
+        }
+        Err(err) => {
+            *cursor = prev_cursor;
+            tracing::warn!(%err, "The headless host could not read the clipboard file list; trying again on the next tick");
+            return (VirtualClipboardCollectOutcome::RetryLater, None, None);
+        }
+    };
+
+    let prepared_paths = ctx.file_guard.prepare_clipboard_offered_files(&raw_paths);
+    let prepared_offer =
+        (!prepared_paths.is_empty()).then(|| ctx.shelf.prepare_offer_paths(&prepared_paths));
+
+    if !can_commit() {
+        *cursor = prev_cursor;
+        return (VirtualClipboardCollectOutcome::Cancelled, None, None);
+    }
+    if ctx.clipboard.change_sequence() != seq_before {
+        *cursor = prev_cursor;
+        return (VirtualClipboardCollectOutcome::RetryLater, None, None);
+    }
+    if ctx.file_guard.verify_console_identity().is_err() {
+        *cursor = prev_cursor;
+        let mut clear_only = || {
+            ctx.file_guard.commit_clipboard_offered_files(&[]);
+            VirtualClipboardCollectOutcome::Cancelled
+        };
+        let _ = in_commit_lock(&mut clear_only);
+        return (VirtualClipboardCollectOutcome::Cancelled, None, None);
+    }
+
+    let raw_count = raw_paths.len();
+    let mut pending_paths = Some(prepared_paths);
+    let mut pending_offer = Some(prepared_offer);
+    let mut captured_offer_id = None;
+    let mut captured_rollback = None;
+    let mut commit_fn = || {
+        let Some(safe_paths) = pending_paths.take() else {
+            return VirtualClipboardCollectOutcome::Cancelled;
+        };
+        let offer_opt = pending_offer.take().flatten();
+        if safe_paths.is_empty() {
+            ctx.file_guard.commit_clipboard_offered_files(&[]);
+            tracing::warn!(
+                raw_count,
+                "All clipboard files on the headless host were filtered by the security policy or could not be resolved"
+            );
+            return VirtualClipboardCollectOutcome::Empty;
+        }
+        let rollback = ctx
+            .file_guard
+            .commit_clipboard_offered_files_with_rollback(&safe_paths);
+        let Some(prepared) = offer_opt else {
+            if let Some(rollback) = rollback {
+                ctx.file_guard.rollback_clipboard_offered_files(rollback);
+            }
+            return VirtualClipboardCollectOutcome::Empty;
+        };
+        let snapshot = ctx.shelf.commit_prepared_offer(prepared);
+        let offer_id = snapshot.offer_id;
+        match snapshot.to_control_message_for_peer(ctx.peer_caps, true) {
+            Some(msg) => {
+                captured_offer_id = Some(offer_id);
+                captured_rollback = rollback;
+                VirtualClipboardCollectOutcome::Offer(msg)
+            }
+            None => {
+                ctx.shelf.revoke_offer(offer_id);
+                if let Some(rollback) = rollback {
+                    ctx.file_guard.rollback_clipboard_offered_files(rollback);
+                }
+                VirtualClipboardCollectOutcome::Empty
+            }
+        }
+    };
+    match in_commit_lock(&mut commit_fn) {
+        Some(outcome) => (outcome, captured_offer_id, captured_rollback),
+        None => {
+            *cursor = prev_cursor;
+            (VirtualClipboardCollectOutcome::Cancelled, None, None)
+        }
+    }
+}
+
+pub fn collect_virtual_clipboard_tree_offer_since(
+    ctx: &VirtualClipboardCollectContext<'_>,
+    cursor: &mut Option<u64>,
+    can_commit: impl FnOnce() -> bool,
+    in_commit_lock: impl FnOnce(
+        &mut dyn FnMut() -> VirtualClipboardCollectOutcome,
+    ) -> Option<VirtualClipboardCollectOutcome>,
+) -> VirtualClipboardCollectOutcome {
+    let (outcome, offer_id, _) = collect_virtual_clipboard_tree_offer_since_with_rollback(
+        ctx,
+        cursor,
+        can_commit,
+        in_commit_lock,
+    );
+    if matches!(outcome, VirtualClipboardCollectOutcome::Offer(_))
+        && let Some(offer_id) = offer_id
+    {
+        let _ = ctx.shelf.confirm_offer(offer_id);
+    }
+    outcome
+}
+
+pub fn collect_virtual_clipboard_tree_offer_outcome(
+    clipboard: &SystemClipboardPort,
+    file_guard: &HostFileAccessGuard,
+    shelf: &VirtualClipboardShelf,
+    peer_caps: &PeerCapabilitiesExtInfo,
+) -> VirtualClipboardCollectOutcome {
+    let ctx = VirtualClipboardCollectContext {
+        clipboard,
+        file_guard,
+        shelf,
+        peer_caps,
+        expected_seq: None,
+    };
+    let mut cursor = None;
+    collect_virtual_clipboard_tree_offer_since(&ctx, &mut cursor, || true, |op| Some(op()))
+}
+
 pub fn collect_virtual_clipboard_tree_offer(
     clipboard: &SystemClipboardPort,
     file_guard: &HostFileAccessGuard,
     shelf: &VirtualClipboardShelf,
     peer_caps: &PeerCapabilitiesExtInfo,
 ) -> Option<ControlMessage> {
-    let raw_paths: Vec<PathBuf> = clipboard.poll_changed_files().ok().flatten()?;
-    if raw_paths.is_empty() {
-        return None;
+    match collect_virtual_clipboard_tree_offer_outcome(clipboard, file_guard, shelf, peer_caps) {
+        VirtualClipboardCollectOutcome::Offer(msg) => Some(msg),
+        VirtualClipboardCollectOutcome::Empty
+        | VirtualClipboardCollectOutcome::RetryLater
+        | VirtualClipboardCollectOutcome::Cancelled => None,
     }
-    let safe_paths = file_guard.replace_clipboard_offered_files(&raw_paths);
-    if safe_paths.is_empty() {
-        return None;
-    }
-    let snapshot = shelf.offer_paths(&safe_paths);
-    snapshot.to_control_message_for_peer(peer_caps, true)
 }
 
 pub async fn serve_stream_range_request_with_cancel(

@@ -199,6 +199,15 @@ impl InputInjector for OrderedInjector {
     fn update_displays(&mut self, _displays: Vec<DisplayInfo>) {}
 }
 
+/// Turns a small readable number into a sequence that no real clipboard reaches.
+///
+/// Design: on macOS some tests here put remote files on the real pasteboard, and the app remembers
+/// that change count for the whole process as its own copy. A fresh machine starts counting near
+/// zero, so a fake clipboard with small numbers could be taken for that copy and skipped.
+const fn fake_seq(number: u64) -> u64 {
+    (1 << 40) + number
+}
+
 struct DelayedReadBackend {
     seq: AtomicU64,
     delay_ms: Mutex<u64>,
@@ -208,7 +217,7 @@ struct DelayedReadBackend {
 impl DelayedReadBackend {
     fn new() -> Self {
         Self {
-            seq: AtomicU64::new(1),
+            seq: AtomicU64::new(fake_seq(1)),
             delay_ms: Mutex::new(0),
             slot: Mutex::new(None),
         }
@@ -555,7 +564,7 @@ struct FaultInjectingFilesBackend {
 impl FaultInjectingFilesBackend {
     fn new(seq: u64) -> Self {
         Self {
-            seq: AtomicU64::new(seq),
+            seq: AtomicU64::new(fake_seq(seq)),
             text_slot: Mutex::new(None),
             files_slot: Mutex::new(Vec::new()),
             fail_files_once: AtomicBool::new(false),
@@ -564,7 +573,7 @@ impl FaultInjectingFilesBackend {
 
     fn copy_files(&self, seq: u64, files: Vec<std::path::PathBuf>) {
         *self.files_slot.lock().unwrap_or_else(|p| p.into_inner()) = files;
-        self.seq.store(seq, Ordering::SeqCst);
+        self.seq.store(fake_seq(seq), Ordering::SeqCst);
     }
 }
 
@@ -719,7 +728,7 @@ fn legacy_collect_offered_files_since_retries_and_resets_text_dedup() -> TestRes
     });
 
     let mut last_files_seq = None;
-    let mut last_polled_seq = Some(9);
+    let mut last_polled_seq = Some(fake_seq(9));
     let outbound = ClipboardOutboundGuard::new();
     let text_a = blake3::hash(b"T:alpha");
     let mut last_sent = Some((outbound.generation(), text_a));
@@ -745,7 +754,7 @@ fn legacy_collect_offered_files_since_retries_and_resets_text_dedup() -> TestRes
         }
         other => panic!("the first read must return Offered, got {other:?}"),
     }
-    assert_eq!(attempt1, Some(10));
+    assert_eq!(attempt1, Some(fake_seq(10)));
     assert_eq!(last_files_seq, None);
     assert!(outbound.is_duplicate(last_sent, text_a));
 
@@ -770,10 +779,10 @@ fn legacy_collect_offered_files_since_retries_and_resets_text_dedup() -> TestRes
         &mut last_polled_seq,
         &mut last_sent,
         attempt2,
-        Some(10),
+        Some(fake_seq(10)),
     );
-    assert_eq!(last_files_seq, Some(10));
-    assert_eq!(last_polled_seq, Some(10));
+    assert_eq!(last_files_seq, Some(fake_seq(10)));
+    assert_eq!(last_polled_seq, Some(fake_seq(10)));
     assert!(last_sent.is_none());
     assert!(!outbound.is_duplicate(last_sent, text_a));
 
@@ -783,7 +792,7 @@ fn legacy_collect_offered_files_since_retries_and_resets_text_dedup() -> TestRes
         collect_offered_clipboard_files_since(&clipboard, &mut filtered_cursor, Some(&file_guard)),
         LegacyClipboardFilesOutcome::Empty
     );
-    assert_eq!(filtered_cursor, Some(11));
+    assert_eq!(filtered_cursor, Some(fake_seq(11)));
     assert!(
         file_guard
             .authorize(&shared, FileAccessOperation::ReadDownload)
@@ -866,7 +875,7 @@ async fn viewer_pump_skips_spawn_blocking_join_error_and_recovers_next_tick() ->
     let host_backend = Arc::new(MemoryClipboardBackend::new());
     let host_clip: Arc<dyn ClipboardPort> =
         Arc::new(SystemClipboardPort::with_backend(host_backend.clone()));
-    let shared_seq = Arc::new(AtomicU64::new(1));
+    let shared_seq = Arc::new(AtomicU64::new(fake_seq(1)));
     let sys_backend = Arc::new(LockFreePanicSysBackend::new(Arc::clone(&shared_seq)));
     let text_backend = Arc::new(ObservedTextBackend {
         seq: Arc::clone(&shared_seq),
@@ -894,8 +903,10 @@ async fn viewer_pump_skips_spawn_blocking_join_error_and_recovers_next_tick() ->
         .text_slot
         .lock()
         .unwrap_or_else(|p| p.into_inner()) = Some(expected.clone());
+    // As if another test had just put remote files on a real clipboard with a low change count.
+    ghostdesk_infrastructure::record_virtual_clipboard_sequence(2);
     sys_backend.arm_next_blocking_panic();
-    shared_seq.store(2, Ordering::SeqCst);
+    shared_seq.store(fake_seq(2), Ordering::SeqCst);
 
     let deadline = Instant::now() + Duration::from_secs(4);
     let mut delivered = false;
@@ -1003,7 +1014,7 @@ async fn desktop_prepaste_skips_offered_file_seq_and_syncs_new_text_seq() -> Tes
     viewer_backend.copy_files(10, vec![shared_file]);
     let offer_deadline = Instant::now() + Duration::from_secs(2);
     while Instant::now() < offer_deadline {
-        if harness.viewer.last_offered_file_seq() == 10 {
+        if harness.viewer.last_offered_file_seq() == fake_seq(10) {
             break;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -1076,7 +1087,8 @@ async fn desktop_prepaste_skips_offered_file_seq_and_syncs_new_text_seq() -> Tes
     harness.shutdown().await;
 
     assert_eq!(
-        observed_file_seq, 10,
+        observed_file_seq,
+        fake_seq(10),
         "the first tick with mixed formats must really send the file offer and record sequence 10"
     );
     assert!(
@@ -1235,7 +1247,7 @@ async fn desktop_prepaste_arbiter_blocks_stale_text_after_concurrent_file_offer(
     let file_barrier = Arc::new(OneShotBarrier::disarmed());
     let prepaste_barrier = Arc::new(OneShotBarrier::disarmed());
     let viewer_backend = Arc::new(BarrierMixedDesktopBackend {
-        seq: AtomicU64::new(1),
+        seq: AtomicU64::new(fake_seq(1)),
         text_slot: Mutex::new(None),
         files_slot: Mutex::new(Vec::new()),
         poll_thread: Mutex::new(None),
@@ -1281,7 +1293,7 @@ async fn desktop_prepaste_arbiter_blocks_stale_text_after_concurrent_file_offer(
         .files_slot
         .lock()
         .unwrap_or_else(|p| p.into_inner()) = vec![shared_file];
-    viewer_backend.seq.store(10, Ordering::SeqCst);
+    viewer_backend.seq.store(fake_seq(10), Ordering::SeqCst);
 
     let fb = Arc::clone(&file_barrier);
     tokio::task::spawn_blocking(move || fb.wait_entered()).await?;
@@ -1302,7 +1314,7 @@ async fn desktop_prepaste_arbiter_blocks_stale_text_after_concurrent_file_offer(
 
     file_barrier.release();
     let offer_deadline = Instant::now() + Duration::from_secs(2);
-    while harness.viewer.last_offered_file_seq() != 10 {
+    while harness.viewer.last_offered_file_seq() != fake_seq(10) {
         assert!(
             Instant::now() < offer_deadline,
             "the desktop file offer for seq 10 was not sent"
